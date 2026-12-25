@@ -11,7 +11,8 @@
     "test:all": "node scripts/kernel-fetch.mjs && node --test \"tests/*.test.mjs\" \"tests/full/*.test.mjs\"",
     "test:kernel": "node --test tests/kernel.test.mjs",
     "test:bridge": "node --test tests/full/bridge.test.mjs",
-    "build:bridge": "mise exec -C ../bridge -- ../bridge/build.sh"
+    "build:bridge": "mise exec -C ../bridge -- ../bridge/build.sh",
+    "service": "node --no-warnings service/server.mjs"
   },
   "dependencies": {
     "@codemirror/lang-python": "^6.2.1",
@@ -22,7 +23,8 @@
     "@salusoft89/planegcs": "^1.3.0",
     "codemirror": "^6.0.2",
     "lucide": "^1.82.0",
-    "three": "^0.187.0"
+    "three": "^0.187.0",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -31,7 +33,6 @@
     "puppeteer-core": "^25.18.1",
     "pyodide": "314.0.8",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "ws": "^8.23.0"
+    "vite": "^8.3.8"
   }
 }

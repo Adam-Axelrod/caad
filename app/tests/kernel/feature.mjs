@@ -454,9 +454,10 @@ with BuildPart() as p:
     check(Math.abs(py.runPython(`from build123d import import_step\nimport_step("/tmp/back.step").volume`) - fullVolume) < 1e-3, "read back, it has the same volume");
     const stl = call("export_part", bracket, "bracket.py", "stl").files[0].data;
     check(new TextDecoder().decode(stl.slice(0, 40)).startsWith("STL Exported") || stl.length > 1000, `STL: ${stl.length} bytes`);
+    check(new TextDecoder().decode(call("export_part", bracket, "bracket.py", "3mf").files[0].data.slice(0, 2)) === "PK", "3MF: a zip package");
     check(py.runPython("len(_current['shape'].faces())") === call("run", bracket, "bracket.py", 2).summary.faces, "the view's (rolled-back) model is left as it was");
     check(/doesn't build/.test(tryCall("export_part", bracket.replace("radius=5)", "radius=50)"), "bracket.py", "step").error ?? ""), "a part that doesn't build isn't exported");
-    check(/use step or stl/.test(tryCall("export_part", bracket, "bracket.py", "obj").error ?? ""), "unknown formats are refused");
+    check(/use step, stl or 3mf/.test(tryCall("export_part", bracket, "bracket.py", "obj").error ?? ""), "unknown formats are refused");
   });
 });
 

@@ -1,5 +1,6 @@
 // The selection's chip: what is selected, its measurements first and most visible (area, length, radius, the
 // distance and angle between two), then where it is; the build123d selectors (code to copy) behind "Code".
+import { copyText } from "./browser";
 import type { Measures, SelectInfo, SelectedItem } from "./kernel";
 import { num } from "./sketch-code";
 
@@ -84,7 +85,7 @@ function selectorRow(expr: string, label: string | null): HTMLElement {
   code.title = expr;
   const copy = document.createElement("button");
   copy.textContent = "Copy";
-  copy.onclick = () => navigator.clipboard.writeText(expr).then(() => { copy.textContent = "Copied"; });
+  copy.onclick = () => copyText(expr).then(() => { copy.textContent = "Copied"; });
   row.append(code);
   if (label) row.append(tag(label));
   row.append(copy);

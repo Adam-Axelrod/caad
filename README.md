@@ -37,6 +37,10 @@ my-project/
 
 Everything is plain build123d, so designs also run without the browser. From the project's folder, with Python and `build123d==0.13` installed: `python -m designs.box`. Designs with constrained sketches (`from caad import Constrained`, or caad's `points`/`axis`) also need the `caad` module: download [caad.py](https://caad.vercel.app/caad.py) (the one the page runs, also [app/public/caad.py](app/public/caad.py)) into the project's folder. Their sketches then build from the geometry CAAD last saved.
 
+## Running CAAD on your own PC
+
+This fork adds a [PC service](app/service/README.md): the models stay in a folder on your computer, its own build123d builds them (a page is ready in a second or two), and agents work on them with the `caad` command, also when no page is open.
+
 ## Hosting CAAD yourself
 
 Every [release](https://github.com/GustavBorgersen/caad/releases) has a `caad-<version>.zip`: the whole site (app, CAD kernel, agent bridge downloads), loading nothing from other sites. Unzip it into any folder on a static web server — useful where a company network filters CDNs or downloads from caad.vercel.app. Needs HTTPS for *Open folder* and correct MIME types (`.mjs`); see the README in the zip ([app/hosting/README.md](app/hosting/README.md)).

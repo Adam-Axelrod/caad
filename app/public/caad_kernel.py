@@ -9,8 +9,10 @@ import enum
 import inspect
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 
@@ -3430,7 +3432,8 @@ def sketch_action(src, index, actions):
 
 # --- Running ---------------------------------------------------------------------------------
 
-_PROJECT_DIR = "/project"  # the open part's project: its .py files, importable from its parts (docs/07)
+# The open part's project: its .py files, importable from its parts (docs/07). The PC service gives each kernel its own.
+_PROJECT_DIR = os.environ.get("CAAD_PROJECT_DIR", "/project")
 
 
 def _file_data(v):
@@ -4016,14 +4019,21 @@ def patch_param(src, name, expr):
 
 
 def export_part(src, filename, fmt, part=None):
-    """A design, all its features (even when the view is rolled back), as STEP or STL files (docs/08, Export):
+    """A design, all its features (even when the view is rolled back), as STEP, STL or 3MF files (docs/08, Export):
     {"files": [{"part", "data"}], "summary", "skipped"}. With `part`: that part as drawn, one file. Without: STEP is
-    one file, the parts as labelled children of one assembly; STL is one file per part. `skipped` names the parts with
+    one file, the parts as labelled children of one assembly; STL and 3MF are one file per part. `skipped` names the parts with
     no solid, left out. The view's model is left as it was."""
     from build123d import export_step, export_stl
-    writers = {"step": export_step, "stl": export_stl}
+
+    def export_3mf(shape, path):
+        from build123d import Mesher
+        mesher = Mesher()  # millimetres
+        mesher.add_shape(shape, part_number=shape.label or None)
+        mesher.write(path)
+
+    writers = {"step": export_step, "stl": export_stl, "3mf": export_3mf}
     if fmt not in writers:
-        raise ValueError(f"Can't export as '{fmt}': use step or stl.")
+        raise ValueError(f"Can't export as '{fmt}': use step, stl or 3mf.")
     before = globals().get("_current")
     try:
         r = run(src, filename)
@@ -4043,7 +4053,7 @@ def export_part(src, filename, fmt, part=None):
         skipped = [] if part is not None else [n for n in names if n not in {name for name, _ in parts}]
 
         def write(shape):
-            path = f"/tmp/caad-export.{fmt}"
+            path = os.path.join(tempfile.gettempdir(), f"caad-export.{fmt}")
             writers[fmt](shape, path)
             with open(path, "rb") as f:
                 return f.read()

@@ -2,6 +2,7 @@
 // faster than rebuilds, intermediate states are skipped. Calls (selection queries) run in order.
 // Every answer carries `gen`, the number of builds done, so answers about an older model can be ignored.
 
+import { SERVICE, ServiceKernel, type KernelPort } from "./service";
 import { SITE_ROOT } from "./site";
 
 /** A part of the design (docs/08): `solid` once a feature can make a solid (it is listed), `empty` when it has none at the bar yet. */
@@ -205,7 +206,9 @@ type Waiter = { resolve: (r: any) => void; reject: (e: Error) => void };
 type PendingBuild = Waiter & { src: string; filename: string; upto: number | null; editing: number | null };
 
 export class Kernel {
-  private worker = new Worker(new URL("./kernel.worker.ts", import.meta.url), { type: "module", name: SITE_ROOT }); // see site.ts
+  // The PC service's kernel when it serves the page, else the page's own in a worker (its name: see site.ts).
+  private worker: KernelPort = SERVICE !== null ? new ServiceKernel(() => this.onAgain())
+    : new Worker(new URL("./kernel.worker.ts", import.meta.url), { type: "module", name: SITE_ROOT });
   private nextId = 1;
   private waiting = new Map<number, Waiter>();
   private buildInflight = false;
@@ -213,6 +216,8 @@ export class Kernel {
   ready = false;
   onStatus: (text: string) => void = () => {};
   onReady: (seconds: number) => void = () => {};
+  /** A new kernel took over from one that was lost (the PC service): it knows the project, not the model. */
+  onAgain: () => void = () => {};
   onLog: (text: string) => void = (t) => console.log("[python]", t);
 
   constructor() {

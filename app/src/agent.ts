@@ -1,6 +1,8 @@
 // Connection to local caad-mcp bridges (one per agent session) on 127.0.0.1:7337-7346.
 // The page announces its tool list and answers tool calls; the bridge only relays.
+// The PC service (service.ts) has its own connection to the page instead, for agents on that computer.
 import tools from "../../bridge/tools.json";
+import { SERVICE, serviceSocket } from "./service";
 
 export type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 export type ToolHandler = (args: any) => Promise<ToolResult>;
@@ -18,7 +20,7 @@ export type Access = "granted" | "prompt" | "denied" | "none";
 
 /** Whether the page may reach a bridge without the browser asking; "none": the browser has no such permission. */
 export async function localAccess(): Promise<Access> {
-  if (["127.0.0.1", "localhost"].includes(location.hostname)) return "granted";
+  if (SERVICE !== null || ["127.0.0.1", "localhost"].includes(location.hostname)) return "granted";
   const states: string[] = [];
   for (const name of PERMISSIONS) {
     try { states.push((await navigator.permissions.query({ name } as unknown as PermissionDescriptor)).state); }
@@ -44,6 +46,11 @@ export class Agents {
   start() {
     if (this.started) return;
     this.started = true;
+    if (SERVICE !== null) {
+      this.connectService();
+      addEventListener("focus", () => { const ws = this.sockets.get(0); if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "used" })); });
+      return;
+    }
     this.scan();
     setInterval(() => this.scan(), SCAN_MS);
   }
@@ -66,9 +73,13 @@ export class Agents {
     }
   }
 
+  private connectService() {
+    void this.connect(0, serviceSocket("agent"), () => setTimeout(() => this.connectService(), SCAN_MS));
+  }
+
   /** Resolves true when a bridge answered on this port. */
-  private connect(port: number): Promise<boolean> {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+  private connect(port: number, url = `ws://127.0.0.1:${port}`, closed: () => void = () => {}): Promise<boolean> {
+    const ws = new WebSocket(url);
     this.sockets.set(port, ws);
     let settle: (open: boolean) => void = () => {};
     const result = new Promise<boolean>((resolve) => { settle = resolve; });
@@ -77,6 +88,7 @@ export class Agents {
       settle(false);
       this.sockets.delete(port);
       if (this.links.delete(port)) this.onChange(this.connected);
+      closed();
     };
     ws.onerror = () => {}; // nothing listening on this port: normal while scanning
     ws.onmessage = async (e) => {

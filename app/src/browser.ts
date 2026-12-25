@@ -19,3 +19,16 @@ export function folderProblem(): string | null {
   }
   return "Opening folders needs Chrome, Edge or Brave (the File System Access API).";
 }
+
+/** Copy text; also on a plain http:// address (the PC service on a private network), where browsers have no navigator.clipboard. */
+export async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const focused = document.activeElement as HTMLElement | null;
+  const area = Object.assign(document.createElement("textarea"), { value: text });
+  area.style.cssText = "position:fixed;opacity:0";
+  (document.querySelector("dialog[open]") ?? document.body).append(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  focused?.focus();
+}

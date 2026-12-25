@@ -11,6 +11,7 @@ A browser CAD program for build123d (static site) plus a small agent bridge. Doc
 | `app/public/caad_kernel.py` | Python run inside Pyodide: timeline from code, rollback, errors per feature, tessellation, selectors, agent helpers |
 | `app/public/caad.py` | The `caad` module part files import: constrained sketches (`Constrained`), solved by PlaneGCS (`app/src/gcs-solve.ts` in the page), and `points()` / `axis()` / `regions()` / `flip()` / `step_body()` / `onto()` / `color()` (a sketch's points as hole locations, a sketch line as a revolve axis, single regions of a sketch, a plane with its X or Y reversed, one body of an assembly STEP, a sketch on one part brought to another that has moved, a part's colour); must also build outside CAAD |
 | `app/public/agent/guide.md` | The agent's guide, served through MCP (`build123d_guide`): how to work in CAAD, modelling guidelines, build123d, checking work, several parts. Every `python` example must build and every `python snippet` example must run (`tests/kernel/guide.mjs`) |
+| `app/service/` | The PC service (this fork; `app/service/README.md`): serves the built app with the models and a native build123d kernel on the PC, and the `caad` command for agents. The page's side is `app/src/service.ts`; `caad_kernel.py` and `caad.py` are shared, so they must run in Pyodide and in native Python |
 | `bridge/` | `caad-mcp`, the Go MCP bridge (stdio ↔ WebSocket on 127.0.0.1:7337+). `tools.json` and `instructions.md` are the agent's tool definitions and instructions; the page imports `tools.json` too |
 | `examples/` | The bundled examples: a workspace with one project (`caad-examples/`: `pyproject.toml`, `params.py`, `designs/`; `snap_box.py` is a design with two parts) |
 | `spike/` | Feasibility spikes (how the kernel was made to fit in the browser) |
@@ -26,6 +27,7 @@ npm test                          # quick set, ~30 s: kernel tests in Node + UI 
 npm run test:all                  # complete set, ~1.5 min: + every UI suite in tests/full/, agent and bridge (CI runs this)
 npm run test:kernel               # kernel tests only, no browser
 npm run test:bridge               # bridge protocol test
+service/setup.sh                  # (re)install the PC service on this computer; its test: tests/full/service.test.mjs
 ```
 
 **Tests**: `node:test`, files in parallel (details in `app/README.md`). Kernel tests are in `app/tests/kernel/*.mjs`, sharing one kernel booted in Node as the page boots it (`tests/kernel/env.mjs`): test kernel changes there first, they take seconds. UI suites (`tests/ui-smoke.test.mjs`, `tests/full/*.test.mjs`) each start their own Vite server, browser and page (`openApp()` in `tests/ui/env.mjs`); `SHOTS=dir` saves screenshots. The agent and bridge tests are skipped without the bridge binary (`npm run build:bridge` or `CAAD_MCP=path`). `.github/workflows/test.yml` runs the complete set on pull requests and releases.

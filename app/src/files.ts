@@ -1,6 +1,7 @@
 // The Files tab (docs/07 project structure, docs/10 visual system): the workspace's projects, each with its files by
 // kind; new, rename, duplicate and delete in the tree (no system popups: names are typed in the row, deletes happen at
 // once with Undo in a message), and the workspace switcher.
+import { copyText } from "./browser";
 import { icon, type IconName } from "./icons";
 import type { FileKind, ProjectFile, ProjectInfo, Recent, Snapshot, Workspace, WorkspaceIndex } from "./project";
 import { partCss } from "./colors";
@@ -234,7 +235,7 @@ export class FilesPanel {
       if (kind === "design") items.push({ label: "Export STEP", icon: "download", meta: "one assembly", run: () => this.host.exportPart(path, "step") }, { label: "Export STL", icon: "download", meta: "one file per part", run: () => this.host.exportPart(path, "stl") });
       items.push("-");
       if (kind !== "config") items.push({ label: "Rename", icon: "rename", key: "f2", run: () => this.rename(li) }, { label: "Duplicate", icon: "copy", run: () => this.duplicate(path) });
-      items.push({ label: "Copy path", icon: "copy", run: () => navigator.clipboard?.writeText(path) }, "-",
+      items.push({ label: "Copy path", icon: "copy", run: () => copyText(path) }, "-",
         { label: "Delete", icon: "trash", key: "delete", danger: true, run: () => this.remove(path) });
       menu(at, [{ header: baseOf(path), items }]);
     } else if (li.dataset.group === "import") {

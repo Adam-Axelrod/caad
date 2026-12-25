@@ -10,12 +10,13 @@ import { History } from "./history";
 import { icon } from "./icons";
 import { PALETTE, partToken } from "./colors";
 import { Kernel, type Assembly, type BuildResult, type ExportResult, type Feature, type ImportChoices, type ImportSource, type Kind, type Mate, type SelectInfo } from "./kernel";
+import { Conflict, SERVICE, ServiceWorkspace } from "./service";
 import { canOpenFolders, canReopen, examples, forgetFolder, indexWorkspace, openFolder, projectFile, projectOf, recentFolders, rememberFolder, reopen,
   solidParts, STEP, type Recent, type ScannedFile, type Workspace, type WorkspaceIndex } from "./project";
 import { RegionPicker } from "./regions";
 import { renderSelection } from "./selection";
 import { newPartSource, num } from "./sketch-code";
-import { folderProblem } from "./browser";
+import { copyText, folderProblem } from "./browser";
 import { VERSION } from "./version";
 import { Sketcher, TOOLS } from "./sketcher";
 import { onThemeChange, setTheme, themeChoice, type ThemeChoice } from "./theme";
@@ -77,6 +78,7 @@ kernel.onReady = (s) => {
   // No rebuild here: opening a part always builds it, and a build sent before the kernel is ready waits in the
   // worker and runs once it is. Rebuilding here built the part twice at start-up (#3).
 };
+kernel.onAgain = () => { if (state.path?.endsWith(".py")) rebuild(); };
 
 const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 100 ? 1 : 0 });
 
@@ -338,7 +340,7 @@ async function setWorkspace(ws: Workspace, handle?: FileSystemDirectoryHandle) {
   state.failed.clear();
   document.body.classList.remove("no-workspace");
   $("start").hidden = true;
-  try { localStorage.setItem("caad.last", ws.writable ? "folder" : "examples"); } catch { /* private window */ }
+  if (SERVICE === null) try { localStorage.setItem("caad.last", ws.writable ? "folder" : "examples"); } catch { /* private window */ }
   await refreshBrowser();
   if (handle) rememberFolder(handle, state.index.projects.length);
   renderWorkspaceBox();
@@ -350,7 +352,7 @@ async function setWorkspace(ws: Workspace, handle?: FileSystemDirectoryHandle) {
 function renderWorkspaceBox() {
   const ws = state.workspace;
   const n = state.index.projects.length;
-  $("workspace").innerHTML = ws ? `${icon(ws.writable ? "folder" : "lock")}<span class="ws-text"><b>${esc(ws.name)}</b><small>${ws.writable ? "workspace" : "bundled"} · ${n} project${n === 1 ? "" : "s"}</small></span>${icon("swap", "sw")}` : "";
+  $("workspace").innerHTML = ws ? `${icon(ws.writable ? "folder" : "lock")}<span class="ws-text"><b>${esc(ws.name)}</b><small>${ws instanceof ServiceWorkspace ? "on the PC" : ws.writable ? "workspace" : "bundled"} · ${n} project${n === 1 ? "" : "s"}</small></span>${icon("swap", "sw")}` : "";
   $("files-foot").innerHTML = ws ? (ws.writable ? `${icon("check")}Saved to disk as you work` : `${icon("lock")}Examples: edits stay in this page`) : "";
 }
 
@@ -568,7 +570,12 @@ async function applyCode(path: string, code: string, label = "Edit", agent = fal
     state.agent.set(path, new Set([...(state.agent.get(path) ?? []), ...fresh]));
   } else if (agent) state.agent.set(path, new Set(analyzeTexts(code)));
   else state.agent.delete(path);
-  await state.workspace.write(path, code);
+  try { await state.workspace.write(path, code); }
+  catch (e) {
+    if (!(e instanceof Conflict) || agent || path !== state.path) throw e;
+    keepBoth(code);
+    return null;
+  }
   if (isNew) await refreshBrowser();
   else if (agent) files.render();
   if (path !== state.path) return openPart(path);
@@ -579,6 +586,18 @@ async function applyCode(path: string, code: string, label = "Edit", agent = fal
   state.modified = await state.workspace.modified(path);
   refreshUndo();
   return rebuild();
+}
+
+/**
+ * The open file changed outside CAAD while you were changing it (PC service). Yours is in the editor, so the check for
+ * outside edits puts it in the history and shows the other: nothing is lost.
+ */
+function keepBoth(mine: string) {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  editor.setText(mine);
+  state.saved = mine;
+  message("This design was changed outside CAAD while you were editing it. That version is shown now; Undo brings back yours.", { error: true, ms: 12_000 });
 }
 
 /** Feature statements' texts, roughly (top-level statements of the part's block): to see what the agent changed. */
@@ -1192,7 +1211,12 @@ async function saveTyping() {
   history.record(state.path, state.saved, text, "Typing in the code");
   state.saved = text;
   state.agent.delete(state.path);
-  await state.workspace.write(state.path, text);
+  try { await state.workspace.write(state.path, text); }
+  catch (e) {
+    if (e instanceof Conflict) keepBoth(text);
+    else say(`Not saved: ${(e as Error).message}`, true);
+    return;
+  }
   state.modified = await state.workspace.modified(state.path);
   refreshUndo();
   rebuild();
@@ -1227,6 +1251,18 @@ setInterval(async () => {
     }
   } catch { /* file renamed or deleted: keep what we have */ }
 }, POLL_MS);
+
+// Files an agent adds or removes on the PC show up in the tree by themselves.
+let revision: string | null = null;
+setInterval(async () => {
+  const ws = state.workspace;
+  if (!ws?.revision || document.hidden) return;
+  try {
+    const now = await ws.revision();
+    if (revision !== null && now !== revision && !$("parts").querySelector("input")) await refreshBrowser(); // not while a name is typed there
+    revision = now;
+  } catch { /* the PC isn't answering: the next time */ }
+}, 2 * POLL_MS);
 
 // --- Sketching ---------------------------------------------------------------------------------------------------------
 
@@ -1621,7 +1657,7 @@ viewer.onContext = (pick, ev) => {
   const copy = { label: "Copy selector", icon: "copy" as const, run: async () => {
     const info = await kernel.select(part.kind, [part.index]);
     const expr = info.selectors[0]?.expr;
-    if (expr) { await navigator.clipboard?.writeText(expr).catch(() => {}); say(`Copied ${expr}`); }
+    if (expr) { await copyText(expr).catch(() => {}); say(`Copied ${expr}`); }
   } };
   const header = `${pick.kind === "face" ? "Face" : "Edge"} · ${pick.type.toLowerCase()}`;
   const owner = viewer.partOf(part);
@@ -1782,6 +1818,7 @@ $("view").addEventListener("drop", async (e) => {
 });
 
 async function startUp() {
+  if (SERVICE !== null) return setWorkspace(new ServiceWorkspace());
   const last = remember("caad.last");
   if (last === "examples") return setWorkspace(examples());
   if (last === "folder") {

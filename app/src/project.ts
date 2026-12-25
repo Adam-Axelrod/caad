@@ -26,6 +26,8 @@ export interface Workspace {
   restore(snapshot: Snapshot): Promise<void>;
   /** Rename or move a file or a folder (with everything in it). */
   rename(from: string, to: string): Promise<void>;
+  /** Changes when any listed file does, where that is cheap to know: files added or removed outside CAAD then show up by themselves. */
+  revision?(): Promise<string>;
 }
 
 /** Deleted files, kept in memory until the page closes: every file under the deleted path, with its bytes. */

@@ -1,6 +1,7 @@
 // "Agent" button and dialog: connection status, bridge download for this OS, and setup commands.
-import { browserName } from "./browser";
+import { browserName, copyText } from "./browser";
 import { localAccess, type AgentLink, type Agents } from "./agent";
+import { SERVICE } from "./service";
 import { siteUrl } from "./site";
 
 type Os = "linux" | "darwin" | "windows";
@@ -58,6 +59,14 @@ export function setupAgentDialog(dialog: HTMLDialogElement, button: HTMLButtonEl
   detectArch(os).then((a) => { arch = a; if (dialog.open) render(agents.connected); });
 
   const render = (links: AgentLink[]) => {
+    if (SERVICE !== null) {
+      dialog.innerHTML = `
+        <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+        <h2>Agents</h2>
+        <p class="state ${links.length ? "on" : ""}">${links.length ? `Connected to ${esc(links[0].agent)}` : "Connecting to the PC…"}</p>
+        <p>An agent on the PC (e.g. Claude Code) works on the same files: what it changes shows up here within a second. With the <code>caad</code> command it checks, renders and exports designs, also when this page is closed; while it is open, <code>caad tool</code> also reaches what you have selected and your notes.</p>`;
+      return;
+    }
     const c = commands(os, arch);
     const desktop = JSON.stringify({ mcpServers: { caad: { command: c.path.split(" ")[0], args: isLocal() ? [] : ["--allow-origin", location.origin] } } }, null, 2);
     dialog.innerHTML = `
@@ -89,7 +98,7 @@ export function setupAgentDialog(dialog: HTMLDialogElement, button: HTMLButtonEl
         : `${browserName()} is blocking this site from reaching apps on this device, so the page can't find the bridge. Allow it in the site settings (the icon left of the address bar), then reload the page.`;
     });
     dialog.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((b) => {
-      b.onclick = () => navigator.clipboard.writeText(b.dataset.copy!).then(() => { b.textContent = "Copied"; });
+      b.onclick = () => copyText(b.dataset.copy!).then(() => { b.textContent = "Copied"; });
     });
   };
 
