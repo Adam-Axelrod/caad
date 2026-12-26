@@ -15,6 +15,7 @@ export function loadConfig() {
     port: 7350,
     interfaces: ["tailscale0"], // besides this computer itself: the network interfaces to listen on
     autocommit: true, // when the workspace is a git repository
+    autopush: false, // and push the commits to the branch's remote
     ...given,
     workspace: resolve((given.workspace ?? "~/cad-models").replace(/^~(?=\/|$)/, homedir())),
     token: readFileSync(tokenFile, "utf8").trim(),

@@ -233,6 +233,6 @@ function listen() {
 }
 listen();
 setInterval(listen, 15_000);
-if (config.autocommit) autocommit(files);
+if (config.autocommit) autocommit(files, { push: config.autopush === true });
 
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { for (const ws of sockets.clients) ws.terminate(); spare?.stop(); setTimeout(() => process.exit(0), 200); });

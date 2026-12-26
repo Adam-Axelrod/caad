@@ -44,7 +44,8 @@ Run it again after pulling an update. `journalctl --user -u caad` shows the log.
 | `workspace` | `~/cad-models` | The models folder |
 | `port` | `7350` | |
 | `interfaces` | `["tailscale0"]` | Network interfaces to listen on besides this computer itself (`127.0.0.1`) |
-| `autocommit` | `true` | When the models folder is a git repository: commit changes after a quiet minute. Nothing is pushed |
+| `autocommit` | `true` | When the models folder is a git repository: commit changes after a quiet minute |
+| `autopush` | `false` | Also push those commits to the branch's upstream (`git push -u` once by hand first), as a backup. Never by force; tried again while offline. `caad status` says when some aren't pushed. Use a private repository unless your models are public |
 
 ## Security
 

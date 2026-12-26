@@ -245,6 +245,11 @@ def url(a):
 def status(a):
     s = service("GET", "status")
     print(f"Running on port {CONFIG['port']}; models in {s['workspace']}; {s['pages']} page(s) open")
+    if CONFIG.get("autopush"):
+        ahead = subprocess.run(["git", "-C", ROOT, "rev-list", "--count", "@{upstream}..HEAD"], capture_output=True, text=True)
+        n = ahead.stdout.strip()
+        print("Backup: can't tell, the models' branch has no upstream to push to" if ahead.returncode
+              else "Backup: every saved version is pushed" if n == "0" else f"Backup: {n} version(s) not pushed yet (see: journalctl --user -u caad)")
     return 0
 
 
