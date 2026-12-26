@@ -725,7 +725,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "color", "flip", "onto", "points", "regions") + _MATES + ("place",):
+    for name in ("axis", "color", "flip", "onto", "plane_on", "points", "regions") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -3407,6 +3407,7 @@ def sketch_action(src, index, actions):
       {"op": "delete", "entities": [ids], "constraints": [ids]}
     `made` lists the expression each add created (its name)."""
     made = []
+    before = src
     for a in actions:
         a = dict(a)
         op = a["op"]
@@ -3502,8 +3503,38 @@ def sketch_action(src, index, actions):
             src = _sketch_trim(src, index, a["entity"], a["at"])
         else:
             raise ValueError(f"Unknown sketch action '{op}'.")
+    src = _regions_kept(before, src, index)
     ast.parse(src)
     return {"src": src, "model": _sketch_model(src, index), "made": made}
+
+
+def _regions_kept(before, src, index):
+    """Source where regions(sk1, [line1, ...]) with a curve the edits took away is given by a point in that region
+    instead, as it was in the latest run."""
+    def bound(s):
+        return {n.id for st in _constrained_block(s, index)[1].body for n in ast.walk(st) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+    gone = bound(before) - bound(src)
+    if not gone:
+        return src
+    import caad
+    stmt = _constrained_block(src, index)[0]
+    name = stmt.items[0].optional_vars.id if isinstance(stmt.items[0].optional_vars, ast.Name) else None
+    ns = (globals().get("_current") or {}).get("ns") or {}
+    edits = []
+    for call in ast.walk(ast.parse(src)):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "regions" and call.args
+                and isinstance(call.args[0], ast.Name) and call.args[0].id == name):
+            continue
+        for arg in call.args[1:]:
+            if gone & {n.id for n in ast.walk(arg) if isinstance(n, ast.Name)}:
+                try:
+                    face = caad._region(ns[name], eval(compile(ast.Expression(arg), "<regions>", "eval"), dict(ns)))  # noqa: S307
+                except Exception:  # noqa: BLE001 - it wasn't built: the feature says what's missing
+                    continue
+                x, y = caad._region_point(face)
+                edits.append((arg, f"({_fmt(x)}, {_fmt(y)})"))
+    return _replaced(src, edits)
 
 
 # --- Running ---------------------------------------------------------------------------------
@@ -3795,11 +3826,11 @@ def run(src, filename="part.py", upto=None, editing=None):
         mesh["owners"] = [made.owner(name, f) for name, shape in parts for f in shape.faces()]
     t2 = time.perf_counter()
     pose = _pose(ns, src, editing)
-    globals()["_current"] = {"ns": ns, "shape": shape, "part": info["part"], "parts": parts, "pose": pose, "ran": None if error else (src, last)}
+    globals()["_current"] = {"ns": ns, "shape": shape, "part": info["part"], "parts": parts, "pose": pose, "ran": None if error else (src, last), "src": src}
     return {"ok": error is None, "timeline": info, "upto": last, "error": error, "mesh": mesh,
             "assembly": _assembly(ns, src, feats, parts, pose),
             "colors": _colors(src, ns),
-            "sketches": _sketch_outlines(ns, feats, last), "planes": _plane_outlines(ns, feats, last, shape),
+            "sketches": _sketch_outlines(ns, feats, last, src), "planes": _plane_outlines(ns, feats, last, shape),
             "summary": _summary(shape) if mesh else None, **_all_params(src, ns),
             "times": {"build": round(t1 - t0, 3), "mesh": round(t2 - t1, 3)}}
 
@@ -4202,7 +4233,7 @@ def _plane_outlines(ns, feats, last, shape):
     return out
 
 
-def _sketch_outlines(ns, feats, last, tol=0.05, angular=0.2):
+def _sketch_outlines(ns, feats, last, src, tol=0.05, angular=0.2):
     """Outlines of the named sketches up to feature `last` that no feature up to there uses yet, for the view: a
     private sketch adds no material, so it would be invisible otherwise. Each has its drawn lines and its regions
     (to select in the view and extrude: regions(sk1, ...))."""
@@ -4224,7 +4255,8 @@ def _sketch_outlines(ns, feats, last, tol=0.05, angular=0.2):
                 edges = []
         try:
             import caad
-            regions = _region_meshes(ns[name], caad._sketch_areas(ns[name]))
+            areas = caad._sketch_areas(ns[name])
+            regions = _region_meshes(ns[name], areas, _region_codes(src, f["index"], ns, ns[name], areas))
         except Exception:  # noqa: BLE001 - regions are a help for picking; the outline still shows
             regions = []
         placed = []
@@ -4242,7 +4274,7 @@ def _sketch_outlines(ns, feats, last, tol=0.05, angular=0.2):
 
 def sketch_regions(expr):
     """The regions of the sketch a sketch field uses (sk1.sketch or regions(sk1, ...)) in the latest run, to pick them
-    in the view: {"name", "regions": [{"at": [x, y], "selected", "triangles": [x y z…], "lines": [x y z…] (segments)}]}.
+    in the view: {"name", "regions": [{"at": [x, y], "code", "selected", "triangles": [x y z…], "lines": [x y z…] (segments)}]}.
     Selected: the regions the expression uses (for sk1.sketch, those that are material)."""
     import caad
     from build123d import Vector
@@ -4254,14 +4286,14 @@ def sketch_regions(expr):
     areas = caad._sketch_areas(sk)
     node = ast.parse(expr, mode="eval").body
     if isinstance(node, ast.Call):
-        picked = set()
+        chosen = []
         for arg in node.args[1:]:
             try:
-                x, y = eval(compile(ast.Expression(arg), "<regions>", "eval"), dict(ns))  # noqa: S307 - the user's own code
-                picked.add(caad._area_at(areas, float(x), float(y)))
-            except Exception:  # noqa: BLE001 - a point that isn't one: picks nothing
+                at = eval(compile(ast.Expression(arg), "<regions>", "eval"), dict(ns))  # noqa: S307 - the user's own code
+                chosen.append(caad._rings(caad._region(sk, at)))
+            except Exception:  # noqa: BLE001 - nothing there (any more): picks nothing
                 pass
-        selected = [i in picked for i in range(len(areas))]
+        selected = [any(caad._inside(r, *caad._region_point(a)) for r in chosen) for a in areas]
     else:
         try:
             material = sk.sketch_local.faces()
@@ -4271,15 +4303,68 @@ def sketch_regions(expr):
         for a in areas:
             x, y = caad._region_point(a)
             selected.append(any(f.is_inside(Vector(x, y, 0)) for f in material))
-    return {"name": name, "regions": [{**m, "selected": sel} for m, sel in zip(_region_meshes(sk, areas), selected)]}
+    codes = _region_codes(_current["src"], None, ns, sk, areas, name)
+    return {"name": name, "regions": [{**m, "selected": sel} for m, sel in zip(_region_meshes(sk, areas, codes), selected)]}
 
 
-def _region_meshes(sk, areas):
+def _region_codes(src, index, ns, sk, areas, name=None):
+    """What regions(sk1, ...) is given for each area of the sketch: the curves around it, `[line1, line2, circle1]`,
+    with a point when those enclose several; a point inside it, `(5, 3)`, when a curve has no name. `index` is the
+    sketch's feature (else found by its `name`)."""
+    import caad
+    points = [f"({_fmt(x)}, {_fmt(y)})" for x, y in map(caad._region_point, areas)]
+    c = getattr(sk, "_caad_sketch", None)
+    if c is None or not areas:
+        return points
+    try:
+        if index is None:
+            index = next(f["index"] for f in analyze(src)["features"] if f["kind"] == "sketch" and f["name"] == name)
+        _, block, cname = _constrained_block(src, index)
+        # without the block's `c`, as in _axis_options
+        refs = _sketch_refs(block, cname, {k: v for k, v in ns.items() if k != cname}, c)
+    except (ValueError, SyntaxError, StopIteration):
+        return points
+    curves = [e for e in c._entities if isinstance(e, (caad.Line, caad.Circle, caad.Arc)) and not e.construction and id(e) in refs]
+    groups = []  # rectangles, polygons and polylines: (name, their sides)
+    for st in block.body:
+        for t in st.targets if isinstance(st, ast.Assign) else []:
+            obj = ns.get(t.id) if isinstance(t, ast.Name) else None
+            sides = getattr(obj, "lines", obj)
+            if isinstance(sides, list) and sides and all(isinstance(e, caad.Line) for e in sides):
+                groups.append((t.id, sides))
+    return [_region_code(sk, a, p, refs, curves, groups) for a, p in zip(areas, points)]
+
+
+def _region_code(sk, area, point, refs, curves, groups):
+    import caad
+    around = []
+    for m in caad._middles(area):
+        if any(caad._covers(e, *m) for e in around):
+            continue
+        e = next((e for e in curves if caad._covers(e, *m)), None)
+        if e is None:
+            return point
+        around.append(e)
+    found = caad._enclosed(sk, around)
+    x, y = caad._region_point(area)
+    here = [f for f in found if caad._away(f, x, y) == 0]
+    if not here or abs(here[0].area - area.area) > 1e-6 * max(area.area, 1):
+        return point
+    names, left = [], [e for e in curves if any(e is q for q in around)]  # in the order they're drawn
+    for n, sides in groups:
+        if all(any(s is e for e in left) for s in sides):
+            names.append(n)
+            left = [e for e in left if not any(e is s for s in sides)]
+    names += [refs[id(e)] for e in left]
+    return f"[{', '.join(names + ([point] if len(found) > 1 else []))}]"
+
+
+def _region_meshes(sk, areas, codes):
     """Each region of sketch `sk` placed in the world, to draw and pick: {"at": [x, y] (a point inside it, in the
-    sketch's own coordinates, for regions(sk1, ...)), "triangles": [x y z…], "lines": [x y z…] (segments)}."""
+    sketch's own coordinates), "code": what regions(sk1, ...) is given for it, "triangles": [x y z…], "lines": [x y z…] (segments)}."""
     import caad
     out = []
-    for a in areas:
+    for a, code in zip(areas, codes):
         tris, lines = [], []
         for pl in sk.output_placements:
             face = a.moved(pl)
@@ -4297,7 +4382,7 @@ def _region_meshes(sk, areas):
                 pts = _edge_points(e, 0.05, 0.2)
                 for k in range(0, len(pts) - 3, 3):
                     lines += pts[k:k + 6]
-        out.append({"at": list(caad._region_point(a)), "triangles": tris, "lines": lines})
+        out.append({"at": list(caad._region_point(a)), "code": code, "triangles": tris, "lines": lines})
     return out
 
 

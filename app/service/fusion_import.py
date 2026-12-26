@@ -149,7 +149,7 @@ class Design:
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
         body = "\n".join(self.render(self.blocks))
-        used = {n for n in ("Constrained", "regions", "plane_through", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
+        used = {n for n in ("Constrained", "regions", "plane_through", "plane_on", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -303,9 +303,76 @@ class Design:
             p = getattr(Plane, name)
             along = p.z_dir.dot(Plane(o).origin)
             if (tuple(p.x_dir) == x and tuple(p.z_dir) == z) and (Plane(o).origin - p.z_dir * along).length < 1e-9:
-                return f"Plane.{name}" + (f".offset({num(along)})" if abs(along) > 1e-9 else ""), Plane(origin=o, x_dir=x, z_dir=z)
-        return "Plane(" + ", ".join(f"{k}=({', '.join(num(v) for v in t)})" for k, t in (("origin", o), ("x_dir", x), ("z_dir", z))) + ")", \
-            Plane(origin=o, x_dir=x, z_dir=z)
+                plane = Plane(origin=o, x_dir=x, z_dir=z)
+                face = self.face_on(plane) if abs(along) > 1e-9 else None
+                if face:
+                    return f"plane_on(Plane.{name}, {face})", plane
+                return f"Plane.{name}" + (f".offset({num(along)})" if abs(along) > 1e-9 else ""), plane
+        plane = Plane(origin=o, x_dir=x, z_dir=z)
+        code = lambda o: "Plane(" + ", ".join(f"{k}=({', '.join(num(v) for v in t)})" for k, t in (("origin", o), ("x_dir", x), ("z_dir", z))) + ")"  # noqa: E731
+        level = plane.origin.dot(plane.z_dir)
+        face = self.face_on(plane) if abs(level) > 1e-9 else None
+        if face:  # the face gives the height
+            return f"plane_on({code(tuple(round(v, 9) + 0.0 for v in plane.origin - plane.z_dir * level))}, {face})", plane
+        return code(o), plane
+
+    def face_on(self, plane):
+        """What plane_on() is given for this plane: a wall an earlier sketch draws in it, or a face the parts have in it. Fusion's file doesn't say (in a way we can read) which
+        face a sketch was drawn on; any face in its plane moves with it as long as they stay in one plane."""
+        if not self.built():
+            return None
+        for draft in (False, True):  # a wall drawn in an earlier sketch: surer than finding the face again
+            for i, sk in self.sk.items():
+                made = self.kernel._current["ns"].get(sk["name"])
+                for e, name in sk["lines"].items() if made is not None else []:
+                    if self.fixed(self.entities[e]) or bool(self.entities[e].get("construction")) != draft or self.geometry(self.entities[e])["kind"] != "line":
+                        continue
+                    a, b = (sk["plane"].from_local_coords((*uv(self.geometry(self.entities[e])["value"][x]), 0)) for x in ("start", "end"))
+                    if abs(sk["plane"].z_dir.dot(plane.z_dir)) < 1e-9 and all(abs((p - plane.origin).dot(plane.z_dir)) < 1e-6 for p in (a, b)):
+                        return f"{sk['name']}, {name}"
+            if not draft:
+                found = self.faces_in(plane)
+                if found:
+                    return min(found, key=len)
+        return None
+
+    def faces_in(self, plane):
+        from build123d import GeomType
+        found = []
+        for i, (f, _, _) in enumerate(self.kernel._objs("face")):
+            if f.geom_type == GeomType.PLANE and abs(abs(f.normal_at().dot(plane.z_dir)) - 1) < 1e-9 and abs((f.center() - plane.origin).dot(plane.z_dir)) < 1e-6:
+                got = self.kernel.select("face", [i])["selectors"]
+                found += [g["expr"] for g in got[:1] if not g["fragile"]]
+        return found
+
+    def built(self):
+        return bool(self.blocks) and getattr(self.kernel, "_current", None) and self.kernel._current["shape"] is not None
+
+    def traces(self, plane):
+        """The curves of the earlier sketches in this plane (see c.trace): [(kind, key points, code, drawn whole, construction)],
+        the lines that are drawn for real before the construction lines."""
+        import caad
+        c = caad.Constrained()
+        c._line, c._plane = 0, plane
+        out = []
+        for i, sk in self.sk.items():
+            made = self.kernel._current["ns"].get(sk["name"]) if self.built() else None
+            for e, name in sk["lines"].items() if made is not None else []:
+                if self.fixed(self.entities[e]):  # itself from elsewhere
+                    continue
+                try:
+                    curve = eval(name, dict(self.kernel._current["ns"]))
+                    t = c.trace(made, curve)
+                except (TypeError, ValueError, NameError):
+                    continue
+                if isinstance(t, caad.Point):
+                    continue
+                whole = abs(abs(plane.z_dir.dot(sk["plane"].z_dir)) - 1) < 1e-9
+                ends = [(t.start.x, t.start.y), (t.end.x, t.end.y)] if hasattr(t, "start") else []
+                centre = [(t.center.x, t.center.y)] if hasattr(t, "center") else []
+                kind = type(t).__name__.lower()
+                out.append((bool(curve.construction), kind, ends if kind == "line" else [*centre, *ends, t.r], f"c.trace({sk['name']}, {name}", whole, bool(curve.construction)))
+        return [x[1:] for x in sorted(out, key=lambda x: x[0])]
 
     def new(self, kind):
         while True:
@@ -342,7 +409,14 @@ class Design:
                     ends.setdefault(r.get("of"), []).append(p)
         ref, at = {}, {}  # entity id -> code; code -> coordinates (points)
         body, names, projected, loose = [], {}, 0, 0
-        edges = self.project_edges(plane) if any(self.fixed(e) for e in curves) else []
+        projects = any(self.fixed(e) for e in curves)
+        edges = self.project_edges(plane) if projects else []
+        traces = self.traces(plane) if projects else []
+        walls = lambda draft: [(code, ends) for kind, ends, code, _, d in traces if kind == "line" and d == draft]  # noqa: E731
+        carriers, refs = {}, {}  # the fixed lines so far: name -> ends; the traces written for crossings: code -> name
+        sure = {}  # the ends of those that follow earlier sketches: code -> coordinates
+        tied = {"c.origin": (0, 0)} if "c.origin" in at else {}  # and of all that follow the model
+        waiting = []  # projected lines to draw between crossings of the others
         near = lambda a, b: math.dist(a, b) < TOL  # noqa: E731
 
         def point(e, xy):  # the point of curve e at xy: an earlier one it shares, else its coordinates
@@ -374,7 +448,34 @@ class Design:
                 except Unsupported:
                     pass  # its copies are drawn as they are, and it's reported below
 
+        def join():
+            nonlocal projected, loose
+            left = list(waiting)
+            while left:  # a line can hang on one that comes later, so go round until none is found
+                stuck = []
+                for e, n, a, b, made, draft in left:
+                    ends = self.crossings(a, b, [*walls(False), *carriers.items(), *walls(True)], tied, body, refs)
+                    if ends:
+                        projected += 1
+                        body.append(f"{n} = c.line({ends[0]}, {ends[1]}{draft})")
+                        carriers[n] = (a, b)
+                        tied.update(made)
+                        known(e, made)
+                    else:
+                        stuck.append((e, n, a, b, made, draft))
+                if len(stuck) == len(left):
+                    break
+                left = stuck
+            for e, n, a, b, made, draft in left:
+                loose += 1
+                body.append(f"{n} = c.line({pair(a)}, {pair(b)}{draft})")
+                body.append(f"c.fix({n}.start, {n}.end)")
+                known(e, made)
+            waiting.clear()
+
         for e in sorted((e for e in curves if e["id"] not in copies), key=lambda e: not self.fixed(e)):  # projected ones first: the rest is drawn to them
+            if not self.fixed(e):
+                join()  # the projected ones are done
             g = self.geometry(e)
             k, v = g["kind"], g["value"]
             n = names[e["id"]] = ref[e["id"]] = self.new(k)
@@ -395,22 +496,47 @@ class Design:
                 draw = lambda: f"{n} = c.arc({point(e, o)}, {point(e, a)}, {point(e, b)}{draft})"  # noqa: E731, B023
             if self.fixed(e):
                 hit = None
+                matches = lambda ek, ew: (near(ew[0], a) and near(ew[1], b) or near(ew[0], b) and near(ew[1], a)) if k == "line" else \
+                    near(ew[0], want[0]) and abs(ew[-1] - v["radius"]) < TOL and (k == "circle" or {*[tuple(round(q, 2) for q in x) for x in ew[1:3]]} == {tuple(round(q, 2) for q in x) for x in (a, b)})  # noqa: E731, B023
+                drawn = next(((tc, tw) for tk, tw, tc, whole, _ in traces if tk == k and whole and matches(tk, tw)), None)
+                if drawn:  # the earlier sketch's curve itself: surer than finding the edge it made again
+                    projected += 1
+                    body.append(f"{n} = {drawn[0]}, construction={bool(e.get('construction'))})")
+                    if k == "line":
+                        if near(drawn[1][0], b):
+                            made = {f"{n}.start": b, f"{n}.end": a}
+                        carriers[n] = (a, b)
+                        sure.update(made)
+                        tied.update(made)
+                    known(e, made)
+                    continue
+                tips = self.crossings(a, b, walls(False), sure, body, refs) if k == "line" else None
+                if tips:
+                    projected += 1
+                    body.append(f"{n} = c.line({tips[0]}, {tips[1]}{draft})")
+                    carriers[n] = (a, b)
+                    sure.update(made)
+                    tied.update(made)
+                    known(e, made)
+                    continue
                 for ek, ew, owner, i in edges:
                     if ek != k:
                         continue
-                    if k == "line":
-                        same = near(ew[0], a) and near(ew[1], b) or near(ew[0], b) and near(ew[1], a)
-                    else:
-                        same = near(ew[0], want[0]) and abs(ew[3] - v["radius"]) < TOL and (k == "circle" or {*[tuple(round(q, 2) for q in x) for x in ew[1:3]]} == {tuple(round(q, 2) for q in x) for x in (a, b)})
-                    if same:
+                    if matches(ek, ew):
                         got = self.kernel.select("edge", [i])["selectors"]
                         if got and not got[0]["fragile"] and (hit is None or len(got[0]["expr"]) < len(hit[0])):
                             hit = (got[0]["expr"], ew)
                 if hit:
                     projected += 1
-                    body.append(f"{n} = c.project({hit[0]}, construction={bool(e.get('construction'))})")
-                    if k == "line" and near(hit[1][0], b):
-                        made = {f"{n}.start": b, f"{n}.end": a}
+                    body.append(f"{n} = c.project({hit[0]}, construction={bool(e.get('construction'))}{', sort_ends=True' if k == 'line' else ''})")
+                    if k == "line":
+                        carriers[n] = (a, b)
+                        if (round(b[0], 5), b[1]) < (round(a[0], 5), a[1]):
+                            made = {f"{n}.start": b, f"{n}.end": a}
+                        tied.update(made)
+                elif k == "line":
+                    waiting.append((e, n, a, b, made, draft))
+                    continue
                 else:
                     loose += 1
                     body.append(f"{n} = c.{k}(" + (f"{pair(a)}, {pair(b)}" if k == "line" else f"{pair(want[0])}, {num(want[1])}" if k == "circle" else ", ".join(pair(x) for x in want[:3])) + draft + ")")
@@ -420,6 +546,7 @@ class Design:
             else:
                 body.append(draw())
             known(e, made)
+        join()
         for pat in patterns:
             center = next((ref[i] for i in [pat["center"]] if i in ref), "c.origin" if near(pat["at"], (0, 0)) else pair(pat["at"]))
             n = self.new("pattern")
@@ -456,6 +583,35 @@ class Design:
         self.sk[s["id"]] = {"name": name, "plane": plane, "code": code, "lines": names}
         self.put(part, f"# Fusion: {self.features[s['owner']]['name']}\n" + "\n".join(lines))
         return notes, "partly" if odd or moved > TOL else "ok"
+
+    def crossings(self, a, b, lines, at, body, refs):
+        """Code for the ends of a projected line that follow the model: each the end of an earlier one (`at`), or where
+        two of `lines` [(code, ends)] cross, the first ones preferred. None when they can't be found. Traces that get
+        used are written to `body` and named in `refs`."""
+        def off(p, q, r):
+            return abs((r[0] - q[0]) * (p[1] - q[1]) - (r[1] - q[1]) * (p[0] - q[0])) / math.dist(q, r)
+
+        def square(x, y):
+            (p, q), (r, s) = x[1], y[1]
+            return abs((q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])) > 1e-3 * math.dist(p, q) * math.dist(r, s)
+
+        out = []
+        for p in (a, b):
+            code = next((k for k, xy in at.items() if math.dist(xy, p) < TOL), None)
+            if code is None:
+                here = sorted((x for x in lines if off(p, *x[1]) < TOL), key=lambda x: off(a, *x[1]) + off(b, *x[1]) > TOL)  # along the line itself first
+                code = next(((x[0], y[0]) for i, x in enumerate(here) for y in here[i + 1:] if square(x, y)), None)
+                if code is None:
+                    return None
+            out.append(code)
+        for i, code in enumerate(out):
+            if isinstance(code, tuple):
+                for x in code:
+                    if x.startswith("c.trace(") and x not in refs:
+                        refs[x] = self.new("ref")
+                        body.append(f"{refs[x]} = {x})")
+                out[i] = f"c.crossing({', '.join(refs.get(x, x) for x in code)})"
+        return out
 
     def sketch_pattern(self, v, record):
         """A circular sketch pattern, checked: its copies are where turning the originals puts them."""
@@ -719,19 +875,22 @@ class Design:
             raise Unsupported("its sketch wasn't imported" if len(ids) == 1 else "it uses several sketches at once")
         sk = self.sk[ids.pop()]
         faces = [self.region(p["target"]["value"]["region"]) for p in got]
-        areas = caad._sketch_areas(self.kernel._current["ns"][sk["name"]])
+        cur = self.kernel._current
+        areas = caad._sketch_areas(cur["ns"][sk["name"]])
+        if "codes" not in sk:
+            sk["codes"] = self.kernel._region_codes(cur["src"], None, cur["ns"], cur["ns"][sk["name"]], areas, sk["name"])
         chosen, total = [], 0
-        for a in areas:
+        for a, code in zip(areas, sk["codes"]):
             p = caad._region_point(a)
             if any(caad._inside(caad._rings(f), *p) for f in faces):
-                chosen.append(p)
+                chosen.append(code)
                 total += a.area
         want = sum(f.area for f in faces)
         if abs(total - want) > max(1e-3 * want, 1e-3):
             raise Unsupported(f"its profile has an area of {want:.2f} mm² in Fusion and {total:.2f} here")
         if len(chosen) == len(areas) == 1:
             return sk, f"{sk['name']}.sketch"
-        return sk, f"regions({sk['name']}, {', '.join(pair(p) for p in chosen)})"
+        return sk, f"regions({sk['name']}, {', '.join(chosen)})"
 
     def keys(self, shape, floor=0.02):
         """The final bodies this solid (still) holds, by overlap."""

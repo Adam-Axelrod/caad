@@ -223,11 +223,13 @@ class Constrained:
         """A closed polygon through the points."""
         return Polygon(self, points, construction)
 
-    def project(self, item, construction=True):
+    def project(self, item, construction=True, sort_ends=False):
         """Part geometry in the sketch, to constrain to: an edge (a line, circle or arc) or a vertex of the part,
         projected onto the sketch plane as fixed geometry, e.g. `ref1 = c.project(part.edges().sort_by(Axis.Z)[-1])`.
         The selector runs on every build, so the reference follows the part. Only a guide (construction) unless
-        construction=False, which makes it part of the sketch's regions."""
+        construction=False, which makes it part of the sketch's regions.
+        Which end of an edge is its start can change when the part changes size: with sort_ends=True a line starts at
+        its left end (the lower one if it's upright), so what is tied to `ref1.end` stays there."""
         from build123d import Edge, GeomType, Plane, Vector, Vertex
         if isinstance(item, (list, tuple)):
             if len(item) != 1:
@@ -255,6 +257,8 @@ class Constrained:
             a, b = local(item.position_at(0)), local(item.position_at(1))
             if math.dist(a, b) < TOLERANCE:  # straight through the plane: a point
                 return point(a)
+            if sort_ends and (b[0] < a[0] - 1e-6 or (abs(a[0] - b[0]) <= 1e-6 and b[1] < a[1])):
+                a, b = b, a
             return made(Line(self, point(a), point(b), construction))
         if item.geom_type != GeomType.CIRCLE:
             raise ValueError(f"project() takes lines, circles and arcs; this edge is a {item.geom_type.name.lower()}.")
@@ -269,6 +273,49 @@ class Constrained:
         if (s[0] - center[0]) * (m[1] - center[1]) - (s[1] - center[1]) * (m[0] - center[0]) < 0:
             s, e = e, s  # arcs go counter-clockwise
         return made(Arc(self, point(center), point(s), point(e), construction))
+
+    def trace(self, sketch, curve, construction=True):
+        """A curve of an earlier sketch in this one, as fixed geometry to constrain to: `ref1 = c.trace(sk1, line5)`.
+        In a parallel plane it's the curve itself, seen straight on. In a tilted one it's the line where the wall that
+        `line5` makes when extruded crosses this sketch (only its direction and place count, not its length). Like
+        project() it follows its source, but it doesn't depend on finding an edge of the part again."""
+        from build123d import Edge, Plane, Vector
+        c = getattr(sketch, "_caad_sketch", None)
+        if c is None:
+            raise TypeError(f"trace() takes a sketch with a Constrained block (`with BuildSketch(...) as sk1:`), not {sketch!r}.")
+        if not isinstance(curve, (Line, Circle, Arc)) or not any(e is curve for e in c._entities):
+            raise TypeError(f"trace() takes a line, circle or arc of that sketch, not {curve!r}.")
+        here, there = self._plane or Plane.XY, Plane(sketch.output_placements[0])
+        if abs(abs(here.z_dir.dot(there.z_dir)) - 1) < 1e-9:
+            return self.project(curve._edge().moved(sketch.output_placements[0]), construction)
+        if not isinstance(curve, Line):
+            raise ValueError("trace() takes circles and arcs of sketches parallel to this one; that sketch is tilted.")
+        a, b = (there.from_local_coords((*_xy(p), 0)) for p in (curve.start, curve.end))
+        wall = (b - a).cross(there.z_dir).normalized()
+        along = wall.cross(here.z_dir)
+        if along.length < 1e-9:
+            raise ValueError("The wall that line makes is parallel to this sketch, so it doesn't cross it.")
+        along = along.normalized()
+        # the point of both planes nearest the line's start: a + s·wall-free step within the wall, onto this plane
+        step = along.cross(wall)
+        q = a + step * ((here.origin - a).dot(here.z_dir) / step.dot(here.z_dir))
+        return self.project(Edge.make_line(Vector(q), Vector(q + along * 10)), construction)
+
+    def crossing(self, a, b):
+        """The point where two fixed lines (from project() or trace(), or between fixed points) cross, extended if
+        need be: a fixed point that follows them, `line1 = c.line(c.crossing(ref1, ref2), c.crossing(ref2, ref3))`."""
+        for line in (_l(a), _l(b)):
+            if not (line.start.fixed and line.end.fixed):
+                raise ValueError(f"crossing() takes fixed lines, from project() or trace(); {line!r} can move. Use c.on() twice instead.")
+        (ax, ay), (bx, by), (px, py), (qx, qy) = map(_xy, (a.start, a.end, b.start, b.end))
+        ux, uy, vx, vy = bx - ax, by - ay, qx - px, qy - py
+        det = ux * vy - uy * vx
+        if abs(det) < 1e-9 * math.hypot(ux, uy) * math.hypot(vx, vy):
+            raise ValueError("Those lines are parallel: they don't cross.")
+        t = ((px - ax) * vy - (py - ay) * vx) / det
+        p = Point(self, ax + t * ux, ay + t * uy, fixed=True)
+        p.reference = True
+        return p
 
     # Operations: new geometry from existing geometry, kept related to it by constraints
 
@@ -691,6 +738,30 @@ def plane_through(sketch, line):
                  if hasattr(sketch.output_placements[0], "to_plane") else Plane(sketch.output_placements[0]).z_dir))
 
 
+def plane_on(plane, face, line=None):
+    """The plane moved along its normal onto a flat face parallel to it: `plane_on(Plane.YZ, part.faces().sort_by(
+    Axis.X)[-1])`. A sketch on it follows that face, while its origin stays level with the plane's, unlike a sketch on
+    the face itself, whose origin is the face's centre. Or onto the wall a line of a sketch makes when extruded:
+    `plane_on(Plane.YZ, sk1, line5)`, which doesn't depend on finding the face again."""
+    from build123d import Face, GeomType, Plane
+    if line is not None:
+        if not isinstance(plane, Plane):
+            raise TypeError(f"plane_on() takes a plane, not {plane!r}.")
+        wall = plane_through(face, line)
+        if abs(abs(wall.z_dir.dot(plane.z_dir)) - 1) > 1e-6:
+            raise ValueError("plane_on() takes a line whose wall is parallel to the plane.")
+        return plane.offset((wall.origin - plane.origin).dot(plane.z_dir))
+    if isinstance(face, (list, tuple)):
+        if len(face) != 1:
+            raise ValueError(f"plane_on() takes one face; the selector gave {len(face)}.")
+        face = face[0]
+    if not isinstance(plane, Plane) or not isinstance(face, Face):
+        raise TypeError(f"plane_on() takes a plane and a face, not {plane!r} and {face!r}.")
+    if face.geom_type != GeomType.PLANE or abs(abs(face.normal_at().dot(plane.z_dir)) - 1) > 1e-6:
+        raise ValueError("plane_on() takes a flat face parallel to the plane.")
+    return plane.offset((face.center() - plane.origin).dot(plane.z_dir))
+
+
 def flip(plane, x=False, y=False):
     """The plane with its X and/or Y direction reversed, at the same origin: `flip(Plane.XY.offset(10), x=True)`.
     A plane is right-handed (its normal is X × Y), so reversing one of them also turns the plane to face the other
@@ -724,27 +795,28 @@ def step_body(path, body):
 
 
 def regions(sketch, *at):
-    """Single regions of a sketch, by a point inside each (in the sketch's own coordinates), to extrude or revolve
-    only those: `extrude(regions(sk1, (5, 3), (-5, 3)), amount=5)`. Every area the sketch's lines enclose is a
+    """Single regions of a sketch, to extrude or revolve only those. Every area the sketch's lines enclose is a
     region of its own: a circle inside a rectangle makes two (the ring and the disc), a line across a rectangle
     splits it in two, and crossing circles make three. (`sk1.sketch` instead alternates material and hole.)
+    Each region is given in one of two ways:
+    - the curves around it, in a list: `extrude(regions(sk1, [rect1, circle1]), amount=5)` is the ring, `[circle1]`
+      the disc, `[line1, line2, arc1]` the area between those three. It stays that area when sizes change. A
+      rectangle, polygon or polyline stands for all its sides. If the curves enclose several such areas, add a
+      point to say which (the nearest is used): `[line1, circle1, (5, 3)]`.
+    - a point inside it, in the sketch's own coordinates: `regions(sk1, (5, 3))`. It stays that point when sizes
+      change. The only way for a sketch without a Constrained block.
     Chosen regions that touch are merged."""
     from build123d import Sketch
     if not hasattr(sketch, "output_placements"):
         raise TypeError(f"regions() takes a sketch (`with BuildSketch(...) as sk1:`), not {sketch!r}.")
     if not at:
-        raise ValueError("Choose at least one region: regions(sk1, (x, y)) with a point inside it.")
-    areas = _sketch_areas(sketch)
-    chosen = []
+        raise ValueError("Choose at least one region: regions(sk1, [line1, circle1]) with the curves around it, "
+                         "or regions(sk1, (x, y)) with a point inside it.")
+    faces = []
     for p in at:
-        x, y = _pair(p)
-        i = _area_at(areas, x, y)
-        if i is None:
-            raise ValueError(f"No region of the sketch contains ({x:g}, {y:g}): the point is outside its closed loops "
-                             "or on a line. Choose the regions again.")
-        if i not in chosen:
-            chosen.append(i)
-    faces = [areas[i] for i in chosen]
+        f = _region(sketch, p)
+        if not any(f is g for g in faces):
+            faces.append(f)
     if len(faces) > 1:
         faces = faces[0].fuse(*faces[1:]).clean().faces()
     return Sketch([f.moved(pl) for pl in sketch.output_placements for f in faces])
@@ -1434,6 +1506,94 @@ def _inside(rings, x, y):
             if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
                 n = not n
     return n
+
+
+def _region(sketch, at):
+    """The region `at` gives (see regions()): the face, in the sketch's coordinates."""
+    if isinstance(at, _Entity) or hasattr(at, "lines") or (isinstance(at, (list, tuple)) and not at) or (isinstance(at, (list, tuple)) and any(not isinstance(v, (int, float)) for v in at)):
+        curves, near = _region_curves(sketch, at)
+        found = _enclosed(sketch, curves)
+        if len(found) > 1 and near is None:
+            raise ValueError(f"The curves enclose {len(found)} regions that touch all of them: add a point to say which, "
+                             "as in [line1, circle1, (5, 3)], or choose the regions again.")
+        if not found:
+            raise ValueError("The sketch has no region with all these curves around it. Choose the regions again.")
+        return found[0] if len(found) == 1 else min(found, key=lambda f: _away(f, *near))
+    x, y = _pair(at)
+    areas = _sketch_areas(sketch)
+    i = _area_at(areas, x, y)
+    if i is None:
+        raise ValueError(f"No region of the sketch contains ({x:g}, {y:g}): the point is outside its closed loops "
+                         "or on a line. Choose the regions again.")
+    return areas[i]
+
+
+def _region_curves(sketch, at):
+    """(the curves, the point or None) of a region given by the curves around it."""
+    c = getattr(sketch, "_caad_sketch", None)
+    if c is None:
+        raise TypeError("Only a sketch with a Constrained block has named curves: give a point inside the region instead.")
+    curves, near = [], None
+
+    def take(v):
+        nonlocal near
+        if isinstance(v, (Line, Circle, Arc)):
+            if not any(e is v for e in c._entities):
+                raise ValueError(f"{v!r} is in another sketch: a region is given by curves of its own sketch.")
+            if v.construction:
+                raise ValueError(f"{v!r} is a construction line: it is no edge of a region.")
+            if not any(e is v for e in curves):
+                curves.append(v)
+        elif hasattr(v, "lines"):
+            take(list(v.lines))
+        elif isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(q, (int, float)) for q in v):
+            near = _pair(v)
+        elif isinstance(v, (list, tuple)):
+            for q in v:
+                take(q)
+        else:
+            raise TypeError(f"A region is given by lines, circles and arcs of the sketch, not {v!r}.")
+
+    take(at)
+    if not curves:
+        raise ValueError("A region needs at least one curve around it.")
+    return curves, near
+
+
+def _enclosed(sketch, curves):
+    """The areas that touch all these curves. Looked for among what the curves alone enclose, so other lines of the
+    sketch don't matter (a region stays the same when a line is drawn across it, or a hole inside it); else among
+    the sketch's regions, which have more lines around them (a corner that has since been rounded)."""
+    touching = lambda areas: [a for a in areas if all(any(_covers(e, *p) for p in _middles(a)) for e in curves)]  # noqa: E731
+    return touching(_areas([e._edge() for e in curves])) or touching(_sketch_areas(sketch))
+
+
+def _middles(face):
+    """The middle of each edge around a face."""
+    return [(p.X, p.Y) for p in (e.position_at(0.5) for e in face.edges())]
+
+
+def _covers(e, x, y, tol=1e-5):
+    """Is (x, y) on the curve?"""
+    if isinstance(e, Line):
+        (ax, ay), (bx, by) = _xy(e.start), _xy(e.end)
+        dx, dy = bx - ax, by - ay
+        n = dx * dx + dy * dy
+        t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / n)) if n else 0.0
+        return math.hypot(x - ax - t * dx, y - ay - t * dy) < tol
+    cx, cy = _xy(e.center)
+    if abs(math.hypot(x - cx, y - cy) - e.r) > tol:
+        return False
+    if isinstance(e, Circle):
+        return True
+    a, b = e._angles()
+    return (math.atan2(y - cy, x - cx) - a) % (2 * math.pi) <= b - a + tol
+
+
+def _away(face, x, y):
+    """How far (x, y) is from a face: 0 inside it."""
+    rings = _rings(face)
+    return 0.0 if _inside(rings, x, y) else _clearance(rings, x, y)
 
 
 def _region_point(face):

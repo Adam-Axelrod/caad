@@ -17,6 +17,8 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.match(src, /\.moved\(Location\(\(0, 0, 2\)\)\), amount=10\)/, "a negative second side starts along the first");
   assert.match(src, /amount=7, mode=Mode\.SUBTRACT/);
   assert.match(src, /chamfer\(base_plate\.edges\(\).*, length=1\)/);
+  assert.match(src, /regions\(sk\d, \[|sk\d\.sketch/, "regions are given by the curves around them");
+  assert.doesNotMatch(src, /regions\(sk\d, \(/, "not by points");
   const steps = Object.fromEntries(out.steps.map(([name, state, notes]) => [name, [state, notes.join()]]));
   assert.deepEqual(["Sketch1", "Extrude1", "Extrude2", "Chamfer1"].map((n) => steps[n][0]), ["ok", "ok", "ok", "ok"], out.report);
   assert.match(steps.Sketch1[1], /c\.horizontal\(line2\) \(the drawing doesn't satisfy it\)/, "a constraint that doesn't hold is reported");

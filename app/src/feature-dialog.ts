@@ -25,6 +25,16 @@ export type FeatureDialogHost = {
 };
 
 /** A sketch field's expression that uses a sketch (sk1.sketch, regions(sk1, …)) rather than the part's faces. */
+/** How many regions regions(sk1, ...) gives: its arguments after the sketch, each a point or a list of curves. */
+function regionCount(expr: string): number {
+  let depth = 0, n = 0;
+  for (const c of expr) {
+    if ("([".includes(c)) depth++;
+    else if (")]".includes(c)) { if (--depth === 0) break; }
+    else if (c === "," && depth === 1) n++;
+  }
+  return n;
+}
 const isSketch = (expr: string | null) => expr === null || /^\w+\.sketch$|^regions\(/.test(expr.trim());
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
@@ -229,7 +239,7 @@ export class FeatureDialog {
   private toggleRegion(field: string, r: SketchRegions, index: number) {
     if (!this.detail) return;
     const chosen = r.regions.filter((g, i) => (i === index ? !g.selected : g.selected));
-    this.assign(field, `regions(${[r.name, ...chosen.map((g) => `(${g.at[0]}, ${g.at[1]})`)].join(", ")})`);
+    this.assign(field, `regions(${[r.name, ...chosen.map((g) => g.code)].join(", ")})`);
     this.render();
     this.schedule(0);
   }
@@ -247,7 +257,7 @@ export class FeatureDialog {
       ] };
       const some = expr?.match(/^regions\((\w+)/);
       if (some) {
-        const n = (expr!.match(/\(\s*[-+\d.e]+\s*,\s*[-+\d.e]+\s*\)/g) ?? []).length;
+        const n = regionCount(expr!);
         f.options!.push({ expr: expr!, label: `${some[1]}: ${n} region${n === 1 ? "" : "s"}` });
       } else if (!isSketch(expr)) f.options!.push({ expr: expr!, label: `Faces: ${expr}` });
     }

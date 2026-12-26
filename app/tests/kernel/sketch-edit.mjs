@@ -149,6 +149,43 @@ with BuildPart() as part:
     check(/already constrained/.test(tryCall("sketch_convert", src0, 1).error ?? ""), "a constrained sketch isn't converted again");
   });
 
+  test("references to an earlier sketch: c.trace, c.crossing, plane_on, and stable ends (docs/13)", () => {
+    const src = (w, tail) => `from build123d import *
+from caad import Constrained, plane_on
+
+with BuildPart() as p:
+    with BuildSketch(mode=Mode.PRIVATE) as sk1:
+        with Constrained() as c:
+            rect1 = c.rectangle((0, 0), (${w}, 20))
+            line1 = c.line((10, 0), (${w}, 20))
+            circle1 = c.circle((5, 10), 3)
+    extrude(sk1.sketch, amount=8)
+${tail.map((l) => "    " + l + "\n").join("")}`;
+    const lines = (w, on, body) => src(w, [`with BuildSketch(${on}, mode=Mode.PRIVATE) as sk2:`, "    with Constrained() as d:", ...body.map((l) => "        " + l)]);
+    const value = (code, expr) => { const r = call("run", code, "part.py"); return r.ok ? JSON.parse(call("snippet", `import json\nprint(json.dumps(${expr}))`).output) : r.error.message; };
+    const ends = (n) => `[round(v, 4) + 0.0 for v in (${n}.start.x, ${n}.start.y, ${n}.end.x, ${n}.end.y)]`;
+    const is = (got, want, what) => check(JSON.stringify(got) === JSON.stringify(want), what, got);
+    for (const w of [40, 60]) {
+      is(value(lines(w, "Plane.XY.offset(8)", ["ref1 = d.trace(sk1, line1)", "ref2 = d.trace(sk1, circle1)"]), `${ends("ref1")} + [ref2.r, ref2.center.x, ref1.construction]`),
+        [10, 0, w, 20, 3, 5, true], `in a parallel plane: the curve itself (width ${w})`);
+      is(value(lines(w, "Plane.XY.offset(8)", ["ref1 = d.trace(sk1, line1)", "ref2 = d.trace(sk1, rect1.left)", "p1 = d.crossing(ref1, ref2)"]), "[round(p1.x, 4), round(p1.y, 4)]"),
+        [0, +(-200 / (w - 10)).toFixed(4)], `where two lines cross, extended (width ${w})`);
+      is(value(lines(w, "plane_on(Plane.YZ, sk1, rect1.right)", ["ref1 = d.trace(sk1, rect1.top)"]), `[round(ref1.start.x, 4), round(ref1.end.x, 4), sk2.output_placements[0].position.X]`),
+        [20, 20, w], `on the wall of a line, crossing another wall (width ${w})`);
+      is(value(lines(w, "plane_on(Plane.YZ, p.faces().sort_by(Axis.X)[-1])", ["pass"]), "[round(v, 4) + 0.0 for v in sk2.output_placements[0].position]"),
+        [w, 0, 0], `on a face, the origin level with the plane's (width ${w})`);
+    }
+    is(value(lines(40, "Plane.XZ", ["ref1 = d.trace(sk1, line1)"]), "[round(ref1.start.x, 4), round(ref1.end.x, 4)]"), [10, 10], "a sloping wall: where it crosses the sketch");
+    is(value(lines(40, "Plane.XY.offset(8)", ["ref1 = d.project(p.edges().group_by(Axis.Z)[-1].filter_by(Axis.X).sort_by(Axis.Y)[-1], sort_ends=True)",
+      "ref2 = d.project(p.edges().group_by(Axis.Z)[-1].filter_by(Axis.Y).sort_by(Axis.X)[-1], sort_ends=True)"]), `${ends("ref1")} + ${ends("ref2")}`), [0, 20, 40, 20, 40, 0, 40, 20], "sort_ends: from the left, from below");
+    const fails = (body, on = "Plane.XY.offset(8)") => value(lines(40, on, body), "1");
+    check(/parallel to this sketch/.test(fails(["ref1 = d.trace(sk1, rect1.bottom)"], "Plane.XZ")), "a wall that never crosses it", fails(["ref1 = d.trace(sk1, rect1.bottom)"], "Plane.XZ"));
+    check(/of that sketch/.test(fails(["line9 = d.line((0, 0), (1, 1))", "ref1 = d.trace(sk1, line9)"])), "a curve of another sketch");
+    check(/parallel: they don't cross/.test(fails(["ref1 = d.crossing(d.trace(sk1, rect1.top), d.trace(sk1, rect1.bottom))"])), "parallel lines");
+    check(/fixed lines/.test(fails(["line9 = d.line((0, 0), (1, 1))", "ref1 = d.crossing(d.trace(sk1, rect1.top), line9)"])), "a line that can move");
+    check(/parallel to the plane/.test(fails(["pass"], "plane_on(Plane.YZ, sk1, rect1.top)")), "plane_on a wall across the plane");
+  });
+
   test("references: the part's edges in the sketch (c.project)", () => {
     // A plate with a hole and a rounded corner (40, 30); the sketch on its top face, empty for now.
     const srcRef = (plane, body = "pass") => `from build123d import *

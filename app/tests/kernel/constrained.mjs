@@ -101,6 +101,34 @@ c.vdistance(c.origin, r.center, 20)`), "part.py");
     check(xz.ok && JSON.stringify(xz.summary.bbox.map((v) => +v.toFixed(3))) === JSON.stringify(plain.summary.bbox.map((v) => +v.toFixed(3))), `on Plane.XZ it lands where a plain build123d sketch does (${xz.summary?.bbox})`);
   });
 
+  test("regions(sketch, [curves]): single areas, by the curves around them, at any size", () => {
+    const at = (body, args) => part(body, { plane: "Plane.XY" }).replace("from caad import Constrained", "from caad import Constrained, regions")
+      .replace("extrude(sk1.sketch, amount=5)", `extrude(regions(sk1, ${args}), amount=5)`);
+    const vol = (body, args) => { const x = call("run", at(body, args), "part.py"); return x.ok ? x.summary.volume / 5 : `error: ${x.error?.message}`; };
+    const PI = Math.PI;
+    const ring = (w) => `rect1 = c.rectangle((0, 0), (${w}, 40))\ncircle1 = c.circle((30, 20), 10)`;
+    check(near(vol(ring(60), "[circle1]"), PI * 100, 0.01) && near(vol(ring(60), "circle1"), PI * 100, 0.01), "the disc in a rectangle");
+    check(near(vol(ring(60), "[rect1, circle1]"), 2400 - PI * 100, 0.01), "the ring: the rectangle and the circle are around it");
+    check(near(vol(ring(60), "[rect1, circle1], [circle1]"), 2400, 0.01), "both, merged");
+    check(near(vol(ring(60), "[rect1, circle1], (30, 20)"), 2400, 0.01), "curves and points together");
+    check(near(vol(ring(90), "[rect1, circle1]"), 3600 - PI * 100, 0.01), "a wider rectangle: still the ring");
+    check(near(vol(ring(60), "[rect1]"), 2400, 0.01), "the rectangle alone is all of it, so a hole drawn later doesn't change what is extruded");
+    const wall = (x) => `rect1 = c.rectangle((0, 0), (60, 40))\nline1 = c.line((${x}, 0), (${x}, 40))`;
+    check(near(vol(wall(20), "[rect1.left, line1]"), 800, 0.01) && near(vol(wall(50), "[rect1.left, line1]"), 2000, 0.01),
+      "left of a line, wherever it is", vol(wall(50), "[rect1.left, line1]"));
+    const lens = "circle1 = c.circle((0, 0), 10)\ncircle2 = c.circle((10, 0), 10)";
+    const l = 2 * 100 * Math.acos(0.5) - 5 * Math.sqrt(300);
+    check(/enclose 3 regions/.test(vol(lens, "[circle1, circle2]")), "three areas between two circles: which one is an error without a point", vol(lens, "[circle1, circle2]"));
+    check(near(vol(lens, "[circle1, circle2, (5, 0)]"), l, 0.01) && near(vol(lens, "[circle1, circle2, (-30, 0)]"), 100 * PI - l, 0.01), "with a point: the one it is in, else the nearest");
+    const twice = "rect1 = c.rectangle((0, 0), (20, 10))\nline1 = c.line((0, 0), (20, 0))\nline2 = c.line((20, 10), (20, 0))";
+    check(near(vol(twice, "[line1, line2, rect1.top, rect1.left]"), 200, 0.01), "lines drawn over each other: either names the side");
+    const round = "line1 = c.line((0, 0), (20, 0))\nline2 = c.line(line1.end, (20, 10))\nline3 = c.line(line2.end, (0, 10))\nline4 = c.line(line3.end, line1.start)\narc1 = c.fillet(line2.start, 2)";
+    check(near(vol(round, "[line1, line2, line3, line4]"), 200 - (4 - PI), 0.01), "a corner rounded since: the area with these curves around it", vol(round, "[line1, line2, line3, line4]"));
+    check(/no region with all these curves/.test(vol(ring(60) + "\nline1 = c.line((80, 0), (90, 0))", "[rect1, line1]")), "curves with no area between them: a clear error");
+    check(/construction line/.test(vol(ring(60) + "\nline1 = c.line((0, 0), (9, 9), construction=True)", "[line1]")), "a construction line is refused");
+    check(/at least one curve/.test(vol(ring(60), "[]")) && /not 'x'/.test(vol(ring(60), "['x']")), "nothing, or something else in the list");
+  });
+
   test("regions(sketch, *at): single areas, by a point inside each", () => {
     const at = (body, pts, plane = "Plane.XY") => part(body, { plane }).replace("from caad import Constrained", "from caad import Constrained, regions")
       .replace("extrude(sk1.sketch, amount=5)", `extrude(regions(sk1, ${pts}), amount=5)`);

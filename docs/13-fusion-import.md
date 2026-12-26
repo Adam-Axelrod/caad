@@ -20,10 +20,10 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | :-- | :-- |
 | User parameter | A parameter at the top; formulas keep their names |
 | Dimension with its own number | The number in the sketch |
-| Sketch | `BuildSketch` + `Constrained`, at a fixed plane |
-| Projected edge | `c.project(<edge>)` when a robust selector finds that edge in the model, else a fixed line |
+| Sketch | `BuildSketch` + `Constrained`, on its base plane, or moved with what it was drawn on (below) |
+| Projected edge | The earlier sketch's curve it comes from (`c.trace`), or a line between crossings of those; else `c.project(<edge>)` when a robust selector finds that edge; else a fixed line |
 | Circular sketch pattern | `c.circular_pattern(...)` |
-| Extrude of chosen regions | `extrude(regions(sk, points...))`; one per part it changes |
+| Extrude of chosen regions | `extrude(regions(sk, [curves around it], ...))`; one per part it changes |
 | Two-sided extrude | The sketch moved to where it starts. The second side is measured the other way, so −5 starts 5 mm along |
 | Body | A part of its own, under Fusion's name |
 | Split body | The new body starts as a copy; each copy is cut (`plane_through` a sketch line) |
@@ -32,10 +32,19 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.
 
+## Following size changes
+
+The decoder gives where a sketch's plane and projected lines are, not what they were attached to, so the importer works it out from where they are. In this order, since the first holds best when sizes change:
+
+1. **What an earlier sketch draws there.** A plane is moved onto the wall a sketch line makes (`plane_on(Plane.YZ, sk1, line8)`), a projected line is that sketch's line, or runs between crossings of them. Drawn lines go before construction lines, earlier sketches before later ones.
+2. **What the model has there**: a face (`plane_on(Plane.YZ, <face>)`) or an edge, when a selector finds it by more than its number in a list. Edges are read with `sort_ends=True`: their direction isn't stable.
+3. **The position as a number**, reported as fixed.
+
+Two things that only happen to be in the same place can't be told apart, so check a design after a big change. Lines Fusion has fixed stay fixed, and what its sketches leave free doesn't move by itself.
+
 ## Not yet
 
 - Steps: shell, hole, revolve, patterns of features or bodies, combine, sweep, loft, thread, taper, thin and surface extrudes, extrudes to or from a face, joints other than revolute. Each is reported as missing, and later steps that need it may be too.
-- Sketches don't follow the face they were drawn on: the decoder gives the plane's position, not what it was attached to.
-- `regions()` finds a region by a point, so a big change of size can leave the point outside its region.
+- Edges chosen for fillets and chamfers, and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Splines and text in sketches; the distance between concentric arcs.
 - Import from the page (Files). Now it is a command, for the person or their agent.

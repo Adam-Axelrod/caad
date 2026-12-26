@@ -817,7 +817,7 @@ async function addFeature(kind: AddKind) {
   if (regions.length) { // the regions selected in the view (docs/06: regions(sk1, ...))
     const sketch = regions[0].sketch;
     if (regions.some((r) => r.sketch !== sketch)) { say("Select regions of one sketch, then extrude or revolve them.", true); return; }
-    const expr = `regions(${sketch}, ${regions.map((r) => `(${num(r.at[0])}, ${num(r.at[1])})`).join(", ")})`;
+    const expr = `regions(${sketch}, ${regions.map((r) => r.code).join(", ")})`;
     params = kind === "extrude" ? { to_extrude: expr, amount: "10" } : { profiles: expr };
   } else if (faces) {
     params = { to_extrude: faces, amount: "10" };

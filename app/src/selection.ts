@@ -2,10 +2,9 @@
 // distance and angle between two), then where it is; the build123d selectors (code to copy) behind "Code".
 import { copyText } from "./browser";
 import type { Measures, SelectInfo, SelectedItem } from "./kernel";
-import { num } from "./sketch-code";
 
-/** Selected regions of sketches (from the view): their sketch, and a point inside each in its coordinates. */
-export type SelectedRegion = { sketch: string; at: [number, number] };
+/** Selected regions of sketches (from the view): their sketch, and what regions() is given for each. */
+export type SelectedRegion = { sketch: string; code: string };
 
 const n = (v: unknown) => Number(v).toLocaleString(undefined, { maximumFractionDigits: 3 });
 const vec = (v: unknown) => Array.isArray(v) ? `(${v.map((x) => +Number(x).toFixed(3)).join(", ")})` : String(v);
@@ -28,9 +27,9 @@ export function renderSelection(el: HTMLElement, infos: SelectInfo[], regions: S
   el.hidden = !items.length && !regions.length;
   if (el.hidden) return;
   el.replaceChildren();
-  // Regions are written as regions(sk1, (x, y), ...): the code Extrude and Revolve use for them.
+  // Regions are written as regions(sk1, [line1, circle1], ...): the code Extrude and Revolve use for them.
   const sketches = [...new Set(regions.map((r) => r.sketch))];
-  const regionCode = sketches.map((sk) => `regions(${sk}, ${regions.filter((r) => r.sketch === sk).map((r) => `(${num(r.at[0])}, ${num(r.at[1])})`).join(", ")})`);
+  const regionCode = sketches.map((sk) => `regions(${sk}, ${regions.filter((r) => r.sketch === sk).map((r) => r.code).join(", ")})`);
   const regionTitle = regions.length ? `${regions.length === 1 ? "Region" : `${regions.length} regions`} of ${sketches.join(", ")}` : "";
 
   // What is selected

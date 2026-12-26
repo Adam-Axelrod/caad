@@ -37,7 +37,7 @@ export type NoteStrokes = { strokes: THREE.Vector3[][]; agent: boolean; faded: b
 /** A camera: where it is, what it looks at and which way is up (a note's view, docs/12). */
 export type CamView = { position: [number, number, number]; target: [number, number, number]; up: [number, number, number] };
 
-export type Pick = { kind: "face" | "edge" | "region"; index: number; type: string; point: [number, number, number]; sketch?: string; at?: [number, number] };
+export type Pick = { kind: "face" | "edge" | "region"; index: number; type: string; point: [number, number, number]; sketch?: string; at?: [number, number]; code?: string };
 
 /** A 4×4 row-major matrix as three's. */
 export const matrix4 = (m: number[]) => new THREE.Matrix4().set(...(m as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]));
@@ -372,8 +372,8 @@ export class Viewer {
   }
 
   /** The selected regions of sketches, in the order they were picked. */
-  get selectedRegions(): { sketch: string; at: [number, number] }[] {
-    return this.selection.filter((p) => p.kind === "region").map((p) => ({ sketch: p.sketch!, at: p.at! }));
+  get selectedRegions(): { sketch: string; code: string }[] {
+    return this.selection.filter((p) => p.kind === "region").map((p) => ({ sketch: p.sketch!, code: p.code! }));
   }
 
   /** Highlight geometry on behalf of the agent (shown in blue until the user clicks). */
@@ -411,16 +411,16 @@ export class Viewer {
       const fill = new THREE.Mesh(new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(this.placed(r.triangles, s.on), 3)),
         new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthTest: false, depthWrite: false }));
       fill.renderOrder = 2; // on top of the part (a sketch often lies on it), under the sketch's lines
-      fill.userData = { sketch: s.name, at: r.at, index: this.regionFills.length };
+      fill.userData = { sketch: s.name, at: r.at, code: r.code, index: this.regionFills.length };
       this.regionFills.push(fill);
       this.scene.add(fill);
     }
-    // The selected regions after a rebuild: the same sketch's region at the same point, else no longer selected.
+    // The selected regions after a rebuild: the same sketch's region with the same curves around it or at the same point, else no longer selected.
     const near = (a: [number, number], b: [number, number]) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6;
     this.selection = this.selection.flatMap((p) => {
       if (p.kind !== "region") return [p];
-      const f = this.regionFills.find((x) => x.userData.sketch === p.sketch && near(x.userData.at, p.at!));
-      return f ? [{ ...p, index: f.userData.index }] : [];
+      const f = this.regionFills.find((x) => x.userData.sketch === p.sketch && (x.userData.code === p.code || near(x.userData.at, p.at!)));
+      return f ? [{ ...p, index: f.userData.index, at: f.userData.at, code: f.userData.code }] : [];
     });
     if (this.hovered?.kind === "region") this.hovered = null;
     this.paintRegions();
@@ -1164,7 +1164,7 @@ export class Viewer {
     const region = edgesOnly || noRegions ? undefined : this.raycaster.intersectObjects(this.regionFills, false)[0];
     if (region) {
       const u = region.object.userData;
-      return { kind: "region", index: u.index, type: "region", sketch: u.sketch, at: u.at, point: [region.point.x, region.point.y, region.point.z] };
+      return { kind: "region", index: u.index, type: "region", sketch: u.sketch, at: u.at, code: u.code, point: [region.point.x, region.point.y, region.point.z] };
     }
     if (!this.faces || !this.edges || !this.data) return null;
     const faceHit = edgesOnly ? undefined : this.raycaster.intersectObject(this.faces)[0];

@@ -122,10 +122,11 @@ export type SketchAction =
 
 /** A sketch no feature uses yet, as drawn; the view shows it where the part it is `on` is now (docs/08). */
 export type SketchOutline = { name: string; index: number; on?: string | null; edges: { points: Float32Array }[]; points: number[] /* drawn points, x y z… */;
-  /** Its regions, to select in the view (`at`: a point inside, in the sketch's own coordinates, for regions()). */
-  regions?: { at: [number, number]; triangles: number[]; lines: number[] }[] };
-/** A region of a sketch, to pick in the view: `at` is a point inside it in the sketch's coordinates (for regions()). */
-export type SketchRegion = { at: [number, number]; selected: boolean; triangles: number[] /* x y z per corner */; lines: number[] /* segments */ };
+  /** Its regions, to select in the view (`at`: a point inside, in the sketch's own coordinates; `code`: for regions()). */
+  regions?: { at: [number, number]; code: string; triangles: number[]; lines: number[] }[] };
+/** A region of a sketch, to pick in the view: `at` is a point inside it in the sketch's coordinates, `code` what
+ *  regions() is given for it (the curves around it, or a point). */
+export type SketchRegion = { at: [number, number]; code: string; selected: boolean; triangles: number[] /* x y z per corner */; lines: number[] /* segments */ };
 export type SketchRegions = { name: string | null; regions: SketchRegion[] };
 /** A plane feature as a square: 4 corners, x y z… As drawn, `on` as for a sketch. */
 export type PlaneOutline = { name: string; index: number; on?: string | null; corners: number[] };

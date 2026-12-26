@@ -291,7 +291,7 @@ step("+ Extrude: click the sketch's regions in the view to extrude only those", 
   await app.shot("feature-5-regions.png");
   await ok();
   const src = await code();
-  check(src.includes("from caad import Constrained, regions\n") && /\n    extrude\(regions\(sk1, \([-\d.]+, [-\d.]+\)\), amount=10\)\n$/.test(src) && Math.abs((await volume()) - Math.PI * 100 * 10) < 0.01,
+  check(src.includes("from caad import Constrained, regions\n") && /\n    extrude\(regions\(sk1, \[circle1\]\), amount=10\)\n$/.test(src) && Math.abs((await volume()) - Math.PI * 100 * 10) < 0.01,
     "clicking the ring removes it: only the disc is extruded", src);
   check(await page.evaluate(() => window.caad.regionPicker() === null && window.caad.viewer.tool === null), "the regions are gone with the dialog");
 });
@@ -311,7 +311,7 @@ step("select a sketch's regions in the view first (Shift for more), then Extrude
   await clickRegion(await third(0));
   await clickRegion(await third(2), true);
   await page.waitForFunction(() => /2 regions of sk1/.test(document.getElementById("selection").textContent), { timeout: 10_000 });
-  check(/regions\(sk1, \([\d.]+, [\d.]+\), \([\d.]+, [\d.]+\)\)/.test(await page.$eval("#selection", (e) => e.textContent)), "the chip: 2 regions of sk1, as regions(sk1, ...)", await page.$eval("#selection", (e) => e.textContent));
+  check(/regions\(sk1, \[[^\]]*\brect1\.left\b[^\]]*\], \[[^\]]*\brect1\.right\b[^\]]*\]\)/.test(await page.$eval("#selection", (e) => e.textContent)), "the chip: 2 regions of sk1, as regions(sk1, ...)", await page.$eval("#selection", (e) => e.textContent));
   await page.keyboard.press("e");
   await panelOpen();
   const label = await page.$eval('#feature-panel [data-field="to_extrude"] select', (s) => s.selectedOptions[0].textContent);

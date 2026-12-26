@@ -382,6 +382,34 @@ with BuildPart() as p:
       "axis() refuses a line of another sketch");
   });
 
+  test("the code CAAD writes for a region names the curves around it, and follows edits of the sketch", () => {
+    const src = (body, use = "sk1.sketch") => `from build123d import *\nfrom caad import Constrained, regions\n\nwith BuildPart() as p:\n    with BuildSketch(mode=Mode.PRIVATE) as sk1:\n        with Constrained() as c:\n${body.map((l) => "            " + l + "\n").join("")}    extrude(${use}, amount=5)\n`;
+    const codes = (body) => { const r = call("run", src(body), "part.py"); check(r.ok, "builds", r.error?.message); return call("sketch_regions", "sk1.sketch").regions.map((g) => g.code).sort(); };
+    const same = (body, want, what) => { const got = codes(body); check(JSON.stringify(got) === JSON.stringify(want), what, got); };
+    same(["rect1 = c.rectangle((0, 0), (60, 40))", "circle1 = c.circle((30, 20), 10)"], ["[circle1]", "[rect1, circle1]"], "a rectangle is named as a whole");
+    same(["rect1 = c.rectangle((0, 0), (60, 40))", "line1 = c.line((20, 0), (20, 40))"],
+      ["[rect1.bottom, rect1.right, rect1.top, line1]", "[rect1.bottom, rect1.top, rect1.left, line1]"], "its sides when only some are around the region");
+    same(["poly1 = c.polyline((0, 0), (20, 0), (0, 20), close=True)"], ["[poly1]"], "a closed polyline too");
+    const lens = codes(["circle1 = c.circle((0, 0), 10)", "circle2 = c.circle((10, 0), 10)"]);
+    check(lens.length === 3 && lens.every((x) => /^\[circle1, circle2, \(-?[\d.]+, -?[\d.]+\)\]$/.test(x)), "several between the same curves: with a point", lens);
+    check(/^\([\d.]+, [\d.]+\)$/.test(codes(["c.circle((3, 4), 10)"])[0]), "a curve without a name: a point");
+    // Each code gives its region back.
+    call("run", src(["circle1 = c.circle((0, 0), 10)", "circle2 = c.circle((10, 0), 10)"]), "part.py");
+    for (const x of lens) {
+      const g = call("sketch_regions", `regions(sk1, ${x})`).regions;
+      check(g.filter((q) => q.selected).length === 1 && g.find((q) => q.selected).code === x, `${x} selects its own region`);
+    }
+    // Deleting or trimming a curve a region is named by: the region is kept by a point.
+    const used = src(["rect1 = c.rectangle((0, 0), (60, 40))", "line1 = c.line((20, 0), (20, 40))"], "regions(sk1, [rect1.left, line1], [rect1.right, line1])");
+    call("run", used, "part.py");
+    call("sketch_open", used, 0);
+    const model = call("sketch_action", used, 0, []).model;
+    const id = model.entities.find((e) => e.ref === "line1" || e.name === "line1" || e.expr === "line1")?.id;
+    check(id, "the line's id", model.entities.map((e) => Object.keys(e)).slice(-1));
+    const cut = call("sketch_action", used, 0, [{ op: "delete", entities: [id], constraints: [] }]).src;
+    check(/regions\(sk1, \([\d.]+, [\d.]+\), \([\d.]+, [\d.]+\)\)/.test(cut) && call("run", cut, "part.py").ok, "a deleted line: points instead, and it builds", cut);
+  });
+
   test("extruding chosen regions: sketch_regions for the view, regions(sk1, ...) in the code", () => {
     const src = `from build123d import *\nfrom caad import Constrained\n\nwith BuildPart() as p:\n    with BuildSketch(Plane.XY.offset(3), mode=Mode.PRIVATE) as sk1:\n        with Constrained() as c:\n            rect1 = c.rectangle((0, 0), (60, 40))\n            circle1 = c.circle((30, 20), 10)\n    extrude(sk1.sketch, amount=5)\n`;
     call("run", src, "part.py");
