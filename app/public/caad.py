@@ -738,6 +738,60 @@ def plane_through(sketch, line):
                  if hasattr(sketch.output_placements[0], "to_plane") else Plane(sketch.output_placements[0]).z_dir))
 
 
+def edges_of(part, sketch, *curves):
+    """The edges of a part that curves of a sketch made, to round or chamfer: `fillet(edges_of(box, sk1, rect1.corners[0]),
+    radius=2)`, `chamfer(edges_of(plate, sk1, circle1).sort_by(Axis.Z)[-1], length=1)`. A line, circle or arc gives the
+    edges that lie along it, seen from the sketch's front: those of the sketch's own plane and of every other end of
+    what was extruded from it. A point (a corner, a line's end) gives the edges that run square to the sketch there.
+    Which edges those are doesn't depend on their number, length or order, so it holds when sizes change."""
+    from build123d import Plane, ShapeList
+    c = getattr(sketch, "_caad_sketch", None)
+    if c is None:
+        raise TypeError(f"edges_of() takes a sketch with a Constrained block (`with BuildSketch(...) as sk1:`), not {sketch!r}.")
+    wanted = []
+
+    def take(v):
+        if isinstance(v, _Entity):
+            if not any(e is v for e in c._entities):
+                raise ValueError(f"{v!r} is in another sketch than the one given.")
+            wanted.append(v)
+        elif hasattr(v, "lines"):
+            take(list(v.lines))
+        elif isinstance(v, (list, tuple)):
+            for q in v:
+                take(q)
+        else:
+            raise TypeError(f"edges_of() takes lines, circles, arcs and points of the sketch, not {v!r}.")
+
+    take(list(curves))
+    if not wanted:
+        raise ValueError("Give at least one curve or point: edges_of(part, sk1, line1).")
+    plane = Plane(sketch.output_placements[0])
+    views = [(e, _seen(e, plane)) for e in part.edges()]  # not part.part: inside its own block that is an older copy
+    out = ShapeList()
+    for v in wanted:
+        found = [e for e, view in views if _made(v, view)]
+        if not found:
+            raise ValueError(f"The part has no edge made by {v!r} of the sketch (any more).")
+        out += [e for e in found if not any(e is q for q in out)]
+    return out
+
+
+def _seen(edge, plane):
+    """An edge as seen from a plane's front: (is it straight, points along it)."""
+    return edge.geom_type.name == "LINE", [(p.X, p.Y) for p in (plane.to_local_coords(edge.position_at(t)) for t in (0, 0.27, 0.5, 0.73, 1))]
+
+
+def _made(item, seen, tol=1e-4):
+    """Does an edge (see _seen) lie along a sketch's curve, or run square to the sketch at its point? A straight edge
+    is made by a line and a round one by a circle or arc: a hole's rim in a wall, seen from its side, lies on the line too."""
+    straight, pts = seen
+    ends_on = all(math.dist(p, pts[0]) < tol for p in pts)
+    if isinstance(item, Point):
+        return ends_on and math.dist(pts[0], _xy(item)) < tol
+    return not ends_on and straight == isinstance(item, Line) and all(_covers(item, *p, tol) for p in pts)
+
+
 def plane_on(plane, face, line=None):
     """The plane moved along its normal onto a flat face parallel to it: `plane_on(Plane.YZ, part.faces().sort_by(
     Axis.X)[-1])`. A sketch on it follows that face, while its origin stays level with the plane's, unlike a sketch on

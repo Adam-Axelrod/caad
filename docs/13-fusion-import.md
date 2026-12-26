@@ -27,7 +27,8 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Two-sided extrude | The sketch moved to where it starts. The second side is measured the other way, so −5 starts 5 mm along |
 | Body | A part of its own, under Fusion's name |
 | Split body | The new body starts as a copy; each copy is cut (`plane_through` a sketch line) |
-| Mirror into the same body, fillet, chamfer | The same feature |
+| Mirror into the same body | The same feature |
+| Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
 | Linked design | A design of its own, inserted; its revolute joint a `revolute()` mate, checked against Fusion's position |
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.
@@ -45,6 +46,6 @@ Two things that only happen to be in the same place can't be told apart, so chec
 ## Not yet
 
 - Steps: shell, hole, revolve, patterns of features or bodies, combine, sweep, loft, thread, taper, thin and surface extrudes, extrudes to or from a face, joints other than revolute. Each is reported as missing, and later steps that need it may be too.
-- Edges chosen for fillets and chamfers, and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
+- Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Splines and text in sketches; the distance between concentric arcs.
 - Import from the page (Files). Now it is a command, for the person or their agent.

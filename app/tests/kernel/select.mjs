@@ -37,6 +37,66 @@ z=lambda i: fs[i].center().Z
     check(JSON.stringify(call("measure", [{ kind: "face", index: top }])) === "{}", "one pick: nothing to measure between");
   });
 
+  // Two holes, the picked one smaller: by length it is "the shortest circle", until the sizes change.
+  const plate = (r1, r2, chamfer = "") => `from build123d import *
+from caad import Constrained, edges_of
+
+with BuildPart() as plate:
+    with BuildSketch(Plane.XY, mode=Mode.PRIVATE) as sk1:
+        with Constrained() as c:
+            line1 = c.line((-20, -10), (20, -10))
+            line2 = c.line((20, -10), (22, 10))
+            line3 = c.line((22, 10), (-20, 10))
+            line4 = c.line((-20, 10), (-20, -10))
+            circle1 = c.circle((-10, 0), ${r1})
+            circle2 = c.circle((10, 0), ${r2})
+    extrude(sk1.sketch, amount=5)
+${chamfer}`;
+  const picks = (src, code) => {
+    const r = call("run", src, "plate.py");
+    check(r.ok, "it builds", r.error);
+    const idx = js(py.runPython(`es=${S}.edges(); [i for i,e in enumerate(es) if ${code}]`));
+    return { idx, kind: "edge", ...call("select", "edge", idx) };
+  };
+
+  test("edges a sketch's curves made: named by the curves, and the same edges after a size change", () => {
+    const rim = 'e.geom_type.name=="CIRCLE" and e.center().X < 0 and e.center().Z > 4';
+    const s = picks(plate(2, 3), rim);
+    const expr = s.selectors[0].expr;
+    check(!call("select", "edge", s.idx, true).selectors.some((x) => x.expr.startsWith("edges_of(")), "not where one edge is needed (c.project)");
+    check(expr === "edges_of(plate, sk1, circle1).sort_by(Axis.Z)[-1]" && !s.selectors[0].fragile && resolves(s), "a hole's top rim", s.selectors);
+    const cut = (r1, r2) => {
+      const r = call("run", plate(r1, r2, `    chamfer(${expr}, length=1)\n`), "plate.py");
+      check(r.ok, "the chamfer builds", r.error);
+      return js(py.runPython(`[[round(e.arc_center.X), round(e.radius, 3)] for e in ${S}.edges() if e.geom_type.name=="CIRCLE" and e.center().Z > 4.5]`)).sort((a, b) => a[0] - b[0]);
+    };
+    check(JSON.stringify(cut(2, 3)) === "[[-10,3],[10,3]]", "chamfered: 2 + 1", cut(2, 3));
+    check(JSON.stringify(cut(4, 3)) === "[[-10,5],[10,3]]", "still that hole when it's the larger one");
+  });
+
+  test("edges_of: corners, a rim seen from its side, a curve without edges", () => {
+    call("run", plate(2, 3), "plate.py");
+    const n = (code) => js(py.runPython(`from caad import edges_of
+[len(${code})]`))[0];
+    py.runPython(`plate, sk1 = _current["ns"]["plate"], _current["ns"]["sk1"]
+line1, line2, circle1 = (_current["ns"][k] for k in ("line1", "line2", "circle1"))`);
+    check(n("edges_of(plate, sk1, line1)") === 2, "a line: top and bottom");
+    check(n("edges_of(plate, sk1, line1.end, line2.end)") === 2, "points: the edges running up from them");
+    check(n("edges_of(plate, sk1, [line1, circle1])") === 4, "a list");
+    // A hole through the front wall: seen from sk1 its rim lies on line1, but the line didn't make it.
+    const side = plate(2, 3, `    with BuildSketch(Plane.XZ.offset(10), mode=Mode.PRIVATE) as sk2:
+        with Constrained() as c:
+            circle3 = c.circle((0, 2.5), 1)
+    extrude(sk2.sketch, amount=-3, mode=Mode.SUBTRACT)
+    chamfer(edges_of(plate, sk2, circle3).sort_by(Axis.Y)[0], length=0.3)
+    assert len(edges_of(plate, sk1, line1)) == 2, len(edges_of(plate, sk1, line1))
+`);
+    const r = call("run", side, "plate.py");
+    check(r.ok, "in its own part's block it sees the part as it is now, and a hole's rim isn't the wall line's", r.error);
+    const bad = call("run", plate(2, 3, "    with Locations((-10, 0)):\n        Hole(3)\n    chamfer(edges_of(plate, sk1, circle1), length=0.5)\n"), "plate.py");
+    check(!bad.ok && /no edge made by Circle/.test(bad.error.message), "cut away by a larger hole: says so", bad.error);
+  });
+
   test("two front vertical edges: a group", () => {
     const s = pick("bracket.py", `es=${S}.edges(); ["edge", [i for i,e in enumerate(es) if e.geom_type.name=="LINE" and abs(e.tangent_at(0).Z)>0.99 and e.center().Y < -19]]`);
     check(s.idx.length === 2 && s.items.every((it) => it.type === "LINE" && it.length === 8), "two 8 mm lines", s.items);

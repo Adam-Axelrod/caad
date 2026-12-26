@@ -611,7 +611,7 @@ export class Sketcher implements PointerTool {
     if (!edge) { this.host.status("Click an edge of the part to use it in the sketch."); return; }
     this.busy = true;
     let expr: string | undefined;
-    try { expr = (await this.host.kernel.select("edge", [edge.index])).selectors[0]?.expr; }
+    try { expr = (await this.host.kernel.select("edge", [edge.index], true)).selectors[0]?.expr; }
     catch (e) { this.host.status((e as Error).message); }
     finally { this.busy = false; }
     if (!expr) { this.host.status("No selector found for that edge."); return; }

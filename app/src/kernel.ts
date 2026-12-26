@@ -258,8 +258,9 @@ export class Kernel {
   }
 
   /** Describe selected faces or edges of the current model, with verified selectors. */
-  select(kind: Kind, indices: number[]): Promise<SelectInfo> {
-    return this.call("select", [kind, indices]);
+  /** `one`: a selector that gives exactly one edge whatever the sizes, for c.project. */
+  select(kind: Kind, indices: number[], one = false): Promise<SelectInfo> {
+    return this.call("select", one ? [kind, indices, true] : [kind, indices]);
   }
 
   /** Indices a selector picks in the current model (to keep a selection across rebuilds). */

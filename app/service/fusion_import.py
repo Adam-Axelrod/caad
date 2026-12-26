@@ -149,7 +149,7 @@ class Design:
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
         body = "\n".join(self.render(self.blocks))
-        used = {n for n in ("Constrained", "regions", "plane_through", "plane_on", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
+        used = {n for n in ("Constrained", "regions", "edges_of", "plane_through", "plane_on", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -523,7 +523,7 @@ class Design:
                     if ek != k:
                         continue
                     if matches(ek, ew):
-                        got = self.kernel.select("edge", [i])["selectors"]
+                        got = self.kernel.select("edge", [i], one=True)["selectors"]
                         if got and not got[0]["fragile"] and (hit is None or len(got[0]["expr"]) < len(hit[0])):
                             hit = (got[0]["expr"], ew)
                 if hit:
@@ -1007,6 +1007,24 @@ class Design:
             out += [(part, sorted(set(ix)), s) for part, ix in found.items()]
         return out
 
+    def edges_code(self, part, ix):
+        """The selector of these edges: by the sketch curves that made them when there are any, all at once or one by one."""
+        every, shape = self.kernel._objs("edge"), self.shapes()[part]
+        env, objs = self.kernel._env(), shape.edges()
+
+        def made(ix):
+            want = [every[i][0] for i in ix]
+            for expr in self.kernel._sketch_edges(want, objs, part):
+                got = eval(expr, env)
+                if self.kernel._same_set(got if isinstance(got, list) else [got], want):
+                    return expr
+            return None
+        whole = made(ix)
+        if whole:
+            return whole
+        each = [made([i]) for i in ix] if len(ix) > 1 else [None]
+        return f"[{', '.join(each)}]" if all(each) else self.kernel.select("edge", ix)["selectors"][0]["expr"]
+
     def rounded(self, v, name, kind):
         key = {"fillet": "radius", "chamfer": "length"}[kind]
         written = []
@@ -1014,7 +1032,7 @@ class Design:
             size = s["size"]
             if size["kind"] not in ("distance", "radius", "constant", "equal_distance"):
                 raise Unsupported(f"its size is {size['kind']}")
-            written.append((part, f"# Fusion: {name}\n{kind}({self.kernel.select('edge', ix)['selectors'][0]['expr']}, {key}={self.amount(size['value'])[0]})"))
+            written.append((part, f"# Fusion: {name}\n{kind}({self.edges_code(part, ix)}, {key}={self.amount(size['value'])[0]})"))
         for part, code in written:
             self.put(part, code)
 
@@ -1156,7 +1174,7 @@ class Design:
             for i, (e, part, _) in enumerate(self.kernel._objs("edge")):
                 if mine(part) and e.geom_type == GeomType.CIRCLE and e.is_closed and (e.arc_center - frame.origin).length < TOL \
                         and abs(abs(e.normal().dot(frame.z_dir)) - 1) < 1e-6:
-                    yield self.kernel.select("edge", [i])["selectors"][0]["expr"]
+                    yield self.kernel.select("edge", [i], one=True)["selectors"][0]["expr"]
         row = next(b for b in self.blocks if b[0] is None and b[1][0].startswith(f"place({local}, "))
         self.blocks.remove(row)
         mate = py_name(name, self.taken, "joint")

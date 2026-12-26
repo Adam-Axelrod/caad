@@ -725,7 +725,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "color", "flip", "onto", "plane_on", "points", "regions") + _MATES + ("place",):
+    for name in ("axis", "color", "edges_of", "flip", "onto", "plane_on", "points", "regions") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -803,7 +803,7 @@ def _evaluate(expr, env):
         import caad
         # caad's helpers, which writing the feature imports when it uses them (_ensure_caad_imports): a new
         # extrude of selected regions shows its value before the file imports regions()
-        env = {**{k: getattr(caad, k) for k in ("axis", "flip", "onto", "points", "regions")}, **env}
+        env = {**{k: getattr(caad, k) for k in ("axis", "edges_of", "flip", "onto", "plane_on", "points", "regions")}, **env}
         return {"value": _describe_value(eval(expr, env)), "error": None}
     except Exception as e:  # noqa: BLE001 - shown in the dialog
         return {"value": None, "error": f"{type(e).__name__}: {e}"}
@@ -900,7 +900,7 @@ def feature_grips(kind, exprs):
     import caad
     from build123d import Vector
     env = globals().get("_edit_env") or _env()
-    env = {**{k: getattr(caad, k) for k in ("axis", "flip", "onto", "points", "regions")}, **env}
+    env = {**{k: getattr(caad, k) for k in ("axis", "edges_of", "flip", "onto", "plane_on", "points", "regions")}, **env}
     exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
     val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
     xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
@@ -4455,7 +4455,8 @@ def _same_set(a, b):
 def _env():
     import build123d
     cur = globals().get("_current") or {}
-    return {**vars(build123d), **cur.get("ns", {})}
+    import caad
+    return {**vars(build123d), "edges_of": caad.edges_of, **cur.get("ns", {})}  # edges_of: selectors use it, see _sketch_edges
 
 
 def _base_name(part=None, shape=None):
@@ -4553,8 +4554,51 @@ def _candidates(kind, targets, objs, base):
     return out
 
 
-def select(kind, indices):
-    """Describe the selected faces/edges and suggest verified build123d selectors for them."""
+def _sketch_edges(targets, objs, base):
+    """Selectors of edges by the sketch curves that made them, `edges_of(plate, sk1, circle1)`, also the highest or
+    lowest of those: for edges all made by one sketch, the earliest first."""
+    import caad
+    cur = globals().get("_current") or {}
+    ns, src = cur.get("ns", {}), cur.get("src")
+    out = []
+    try:
+        feats = analyze(src)["features"]
+    except (SyntaxError, TypeError):
+        return out
+    for f in feats:
+        sk = ns.get(f["name"]) if f["kind"] == "sketch" and f["name"] else None
+        c = getattr(sk, "_caad_sketch", None)
+        if c is None or not getattr(c, "_edges", None):
+            continue
+        plane = Plane(sk.output_placements[0])
+        views = [caad._seen(t, plane) for t in targets]
+        items = [e for e in c._entities if isinstance(e, caad.Point) or not e.construction]
+        made = [[e for e in items if caad._made(e, v)] for v in views]
+        if not all(made):
+            continue
+        try:
+            _, block, cname = _constrained_block(src, f["index"])
+        except ValueError:
+            continue
+        refs = {i: r for i, r in _sketch_refs(block, cname, {k: v for k, v in ns.items() if k != cname}, c).items() if not r.startswith(f"{cname}.")}
+        names = [next((refs[id(e)] for e in m if id(e) in refs), None) for m in made]
+        if None in names:
+            continue
+        expr = f"edges_of({base}, {f['name']}, {', '.join(dict.fromkeys(names))})"
+        every = [o for o in objs if any(caad._made(e, caad._seen(o, plane)) for m, n in zip(made, names) for e in m if refs.get(id(e)) == n)]
+        if _same_set(every, targets):
+            out.append(expr)
+            continue
+        for ax in ("X", "Y", "Z"):
+            if abs(abs(plane.z_dir.dot(getattr(Axis, ax).direction)) - 1) < 1e-9:
+                out += [f"{expr}.sort_by(Axis.{ax})[{i}]" if len(targets) == 1 else f"{expr}.group_by(Axis.{ax})[{i}]" for i in (0, -1)]
+    return out
+
+
+def select(kind, indices, one=False):
+    """Describe the selected faces/edges and suggest verified build123d selectors for them. `one`: for where exactly one
+    edge must come out whatever the sizes (c.project, a joint), so not by the sketch curves that made it: a cut can
+    split the edge along a curve in two."""
     cur = globals().get("_current")
     if not cur or cur["shape"] is None:
         return {"items": [], "selectors": []}
@@ -4578,7 +4622,16 @@ def select(kind, indices):
         env = _env()
         # Verify the best candidates first (robust, then short) and stop at three: evaluating each one is slow on a
         # large part. Fragile ones are only shown when no robust one works.
-        candidates = sorted(dict.fromkeys(_candidates(kind, targets, objs, base)), key=lambda c: (c[1], len(c[0])))
+        # One place along an axis is surest, then the sketch curves that made an edge; two steps, or the longest or
+        # largest, can mean something else when sizes change.
+        def rank(c):
+            expr, fragile = c
+            return 3 if fragile else 1 if expr.startswith("edges_of(") else 2 if "SortBy." in expr or expr.count("[") > 1 else 0
+
+        candidates = list(dict.fromkeys(_candidates(kind, targets, objs, base)))
+        if kind == "edge" and not one and not any(rank(c) == 0 for c in candidates):
+            candidates += [(expr, False) for expr in _sketch_edges(targets, objs, base)]
+        candidates.sort(key=lambda c: (c[1] if one else rank(c), len(c[0])))
         for expr, fragile in candidates:
             if fragile and any(not x["fragile"] for x in selectors):
                 break
@@ -4793,7 +4846,7 @@ def api_help(name):
     import inspect
     import build123d
     name = name.strip().removeprefix("build123d.")
-    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions"):  # CAAD's own (build123d has Axis, not axis)
+    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through"):  # CAAD's own (build123d has Axis, not axis)
         return _caad_help(name)
     obj = build123d
     try:
