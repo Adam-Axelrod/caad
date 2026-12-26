@@ -60,3 +60,7 @@ Run it again after pulling an update. `journalctl --user -u caad` shows the log.
 The page sends the version of the file its change was made from. When the file has changed since, the service writes nothing; the page then shows the other version and keeps yours one Undo away. A build that runs longer than three minutes is stopped.
 
 Tests: `node --test tests/full/service.test.mjs` (after `npm run build`).
+
+## Fusion designs
+
+`caad import FILE.f3z [--project P] [--name N]` writes a Fusion design (`.f3d`, or `.f3z` with its linked designs) into a project as CAAD designs with their timeline: parameters, constrained sketches, features, bodies as parts. It prints which steps came across, what was left out and whether each finished part is the same as Fusion's. `service/cadmpeg.sh` gets the program that reads the file, [cadmpeg](https://github.com/cadmpeg/cadmpeg) (Apache-2.0); it runs without network when `bwrap` is installed. How it works and what it knows: [docs/13](../../docs/13-fusion-import.md).

@@ -1,0 +1,1204 @@
+"""Fusion designs (.f3d, .f3z) to CAAD designs, timeline and all (docs/13).
+
+cadmpeg (Apache-2.0, a separate program) decodes the file into JSON: the timeline, sketches with constraints, dimensions
+and parameters, and the finished bodies. This module writes that timeline as a CAAD design, one step at a time, building
+as it goes: selectors come from the model as it is at that step, sketch constraints are kept only when the solver agrees
+with them, and the finished parts are compared with Fusion's own bodies. What doesn't come across is reported."""
+import ast
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+TOL = 1e-3  # mm: decoded geometry against the constraints
+MATCH = 1e-3  # a rebuilt body's volume against Fusion's, relative
+OPS = {"join": None, "cut": "Mode.SUBTRACT", "intersect": "Mode.INTERSECT"}
+
+
+class Unsupported(Exception):
+    """A step (or part of one) this importer can't write; the message says why."""
+
+
+# --- cadmpeg ---------------------------------------------------------------------------------------
+
+def cadmpeg():
+    path = os.environ.get("CAAD_CADMPEG") or os.path.expanduser("~/.local/share/caad/cadmpeg")
+    if not os.path.exists(path):
+        raise SystemExit("cadmpeg isn't installed: run service/cadmpeg.sh")
+    return path
+
+
+def decode(path):
+    """The file's CADIR JSON, and its bodies as a STEP file's bytes. cadmpeg reads a file from anywhere, so it runs
+    without network and sees only that file, when bubblewrap is there."""
+    tool = cadmpeg()
+    with tempfile.TemporaryDirectory(prefix="caad-fusion-") as work:
+        source = "in" + os.path.splitext(path)[1].lower()
+        shutil.copyfile(path, os.path.join(work, source))
+        box, where = [tool], work
+        if shutil.which("bwrap"):
+            links = [x for d in ("lib", "lib64", "bin") if os.path.islink(f"/{d}") for x in ("--symlink", f"usr/{d}", f"/{d}")]
+            box = ["bwrap", "--ro-bind", "/usr", "/usr", *links, "--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent",
+                   "--clearenv", "--ro-bind", tool, "/cadmpeg", "--bind", work, "/work", "--chdir", "/work", "/cadmpeg"]
+            where = "/work"
+        for command, out in (("dump", "out.json"), ("convert", "out.step")):
+            r = subprocess.run([*box, command, f"{where}/{source}", "-o", f"{where}/{out}", "--force"], capture_output=True, text=True, timeout=300)
+            if r.returncode:
+                raise SystemExit(f"cadmpeg can't read {os.path.basename(path)}: {(r.stderr or r.stdout).strip()[-600:]}")
+        with open(os.path.join(work, "out.json"), encoding="utf-8") as f:
+            doc = json.load(f)
+        with open(os.path.join(work, "out.step"), "rb") as f:
+            return doc, f.read()
+
+
+# --- Small helpers -----------------------------------------------------------------------------------
+
+def num(x):
+    """A number as code: no float noise, no -0."""
+    x = float(x)
+    x = round(x, 6 if abs(round(x, 6) - x) < 1e-10 else 9) + 0.0  # 9: an arc must still end on its circle
+    return str(int(x)) if x == int(x) else repr(x)
+
+
+def pair(p):
+    return f"({num(p[0])}, {num(p[1])})"
+
+
+def uv(p):
+    return (p["u"], p["v"])
+
+
+def xyz(p):
+    return (p["x"], p["y"], p["z"])
+
+
+def py_name(text, taken, fallback="part"):
+    name = re.sub(r"\W+", "_", text or "").strip("_").lower() or fallback
+    if name[0].isdigit() or name in RESERVED:
+        name = f"{fallback}_{name}"
+    base, n = name, 2
+    while name in taken:
+        name, n = f"{base}_{n}", n + 1
+    taken.add(name)
+    return name
+
+
+RESERVED = {"c", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+            "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "split",
+            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset"}
+
+
+def picks(ref):
+    """The named picks of a reference, or Unsupported."""
+    p = (ref or {}).get("picks") or {}
+    if p.get("kind") == "named":
+        return p["value"]
+    if p.get("kind") == "rule":
+        return [s for t in p["value"]["terms"] for s in t["seeds"]]
+    raise Unsupported("its selection couldn't be read")
+
+
+def turned(p, about, angle):
+    x, y, c, s = p[0] - about[0], p[1] - about[1], math.cos(angle), math.sin(angle)
+    return (about[0] + x * c - y * s, about[1] + x * s + y * c)
+
+
+def marks(g):
+    """Points that fix where a curve is."""
+    v = g["value"]
+    if g["kind"] == "line":
+        return [uv(v["start"]), uv(v["end"])]
+    if g["kind"] == "point":
+        return [uv(v)]
+    o = uv(v["center"])
+    return [o] + ([(o[0] + v["radius"] * math.cos(t), o[1] + v["radius"] * math.sin(t)) for t in (v["start"], v["end"])] if g["kind"] == "arc" else [])
+
+
+# --- One design ----------------------------------------------------------------------------------------
+
+class Design:
+    """One Fusion component's timeline to one CAAD design. `scope`: its product definition; `finals`: {body key: solid}."""
+
+    def __init__(self, kernel, doc, scope, name, finals, bodies, components):
+        self.kernel, self.name, self.finals, self.components = kernel, name, finals, components
+        d = doc["design"]
+        self.params = {p["id"]: p for p in d["parameters"]}
+        self.features = {f["id"]: f for f in d["features"]}
+        self.entities = {e["id"]: e for e in d["sketch_entities"]}
+        self.sketches = {s["id"]: s for s in d["sketches"]}
+        self.sketch_of = {s["owner"]: s for s in d["sketches"]}
+        self.constraints = d["sketch_constraints"]
+        self.occurrences = {o["id"]: o for o in doc["model"]["occurrences"]}
+        self.scope = scope
+        self.taken = {"c"}
+        self.count = {}
+        self.head, self.blocks = [], []  # blocks: [part name or None, [chunk, ...]]
+        self.parts = {}  # part name -> set of final body keys it holds
+        self.body_names = {k: b.get("name") for k, b in bodies.items()}
+        self.sk = {}  # sketch id -> {"name", "plane", "lines": {entity id: name}}
+        self.steps = []  # (Fusion name, "ok" | "partly" | "missing", [notes])
+        self.notes = []
+        self.user = {}
+        self.placed = {}  # occurrence id -> (part, transform)
+
+    # Code so far
+
+    def source(self, extra=None):
+        imports = {"build123d": {"*"}}
+        body = "\n".join(self.render(self.blocks))
+        used = {n for n in ("Constrained", "regions", "plane_through", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
+        head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
+        return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
+
+    def head_imports(self):
+        return [f"from designs.{m} import {n}" for m, n in sorted(self.imported)] if getattr(self, "imported", None) else []
+
+    @staticmethod
+    def render(blocks):
+        out, seen = [], set()
+        for part, chunks in blocks:
+            if part is None:
+                out += ["\n".join(chunks), ""]
+                continue
+            out.append(f"with {part}:" if part in seen else f"with BuildPart() as {part}:")
+            seen.add(part)
+            out.append("\n\n".join("\n".join("    " + ln if ln else "" for ln in ch.split("\n")) for ch in chunks))
+            out.append("")
+        return out
+
+    def put(self, part, code):
+        if self.blocks and self.blocks[-1][0] == part and part is not None:
+            self.blocks[-1][1].append(code)
+        else:
+            self.blocks.append([part, [code]])
+
+    def run(self):
+        """Build what's written so far; the kernel's result."""
+        r = self.kernel.run(self.source(), f"designs/{self.name}.py")
+        if not r["ok"]:
+            raise Unsupported(f"CAAD couldn't build it ({r['error']['message'][:200]})")
+        return r
+
+    def shapes(self):
+        return dict(self.kernel._current["parts"])
+
+    def attempt(self, what):
+        """Run `what`, and build; undo what it wrote when it fails."""
+        blocks = [[p, list(c)] for p, c in self.blocks]
+        parts, sk = {k: set(v) for k, v in self.parts.items()}, dict(self.sk)
+        try:
+            what()
+            if self.blocks:
+                self.run()
+        except Exception:
+            self.blocks, self.parts, self.sk = blocks, parts, sk
+            if any(p for p, _ in blocks):
+                self.run()  # the model as it was, for the next step
+            raise
+
+    # Parameters
+
+    def write_parameters(self):
+        for p in self.params.values():
+            if p["scope"] == self.scope and not p.get("owner"):
+                self.user[p["id"]] = py_name(p["name"], self.taken, "param")
+        waiting, done = dict(self.user), set()
+        while waiting:  # in the order they need each other
+            ready = [i for i in waiting if not any(r in waiting and r != i for r in self.refs(self.params[i]))] or list(waiting)[:1]
+            for i in ready:
+                self.head.append(f"{waiting.pop(i)} = {self.formula(self.params[i], own=True)}")
+                done.add(i)
+
+    @staticmethod
+    def linked(p):
+        """The parameters a formula refers to, in the order it numbers them."""
+        try:
+            return [r["target"]["value"] for r in p["definition"]["value"]["value"]["refs"]]
+        except (KeyError, TypeError):
+            return []
+
+    def refs(self, p):
+        return set(self.linked(p)) & set(self.user)
+
+    @staticmethod
+    def text(p):
+        try:
+            return p["definition"]["value"]["value"]["text"]
+        except (KeyError, TypeError):
+            return ""
+
+    @staticmethod
+    def value(p):
+        """Its number, in mm or degrees (cadmpeg gives angles in radians)."""
+        v = p["value"]["value"]
+        return math.degrees(v) if ((p.get("kind") or {}).get("value") or {}).get("angle") == 1 else v
+
+    def formula(self, p, own=False, depth=0):
+        """The parameter's expression as Python: user parameters by name, others written out; else its number."""
+        value = self.value(p)
+        if not own and p["id"] in self.user:
+            return self.user[p["id"]]
+        text = re.sub(r"(?<=[\d.])\s*\[?(mm|deg)\]?(?![A-Za-z0-9_])", "", self.text(p)).replace("^", "**").replace(";", ",").strip()
+        names = {q["name"]: q for q in self.params.values() if q["scope"] == p["scope"]}
+        for i, r in enumerate(self.linked(p)):  # cadmpeg writes a parameter in a formula as $0, $1, ...
+            if r in self.params:
+                names[f"_ref{i}"] = self.params[r]
+        text = re.sub(r"\$(\d+)", r"_ref\1", text)
+
+        def sub(m):
+            q = names.get(m[0])
+            if q is None:
+                raise ValueError(m[0])
+            inner = self.formula(q, depth=depth + 1)
+            return inner if inner.isidentifier() or re.fullmatch(r"[\d.]+", inner) else f"({inner})"
+        try:
+            if not text or depth > 8:
+                raise ValueError
+            code = re.sub(r"[A-Za-z_]\w*", sub, text)
+            env = {n: self.value(self.params[i]) for i, n in self.user.items()}
+            if any(not isinstance(n, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name, ast.operator, ast.unaryop, ast.Load))
+                   for n in ast.walk(ast.parse(code, mode="eval"))) or abs(eval(code, {"__builtins__": {}}, env) - value) > 1e-6 * max(1, abs(value)):
+                raise ValueError
+            return num(ast.literal_eval(code)) if re.fullmatch(r"-?[\d.]+", code) else code
+        except (ValueError, SyntaxError, TypeError, ZeroDivisionError, NameError):
+            if text and not re.fullmatch(r"-?[\d.]+", text):
+                self.notes.append(f"parameter {p['name']}: the formula `{self.text(p)}` is written as its number, {num(value)}")
+            return num(value)
+
+    def amount(self, v, sign=1):
+        """(code, number) of a decoded amount, times `sign`."""
+        if v["kind"] == "literal":
+            return num(sign * v["value"]), sign * v["value"]
+        if v["kind"] not in ("parameter", "negated"):
+            raise Unsupported(f"an amount of kind {v['kind']}")
+        p = self.params[v["value"]]
+        if v["kind"] == "negated":
+            sign = -sign
+        code, value = self.formula(p), self.value(p)
+        if sign < 0:
+            code = num(-value) if re.fullmatch(r"-?[\d.]+", code) else f"-{code}" if code.isidentifier() else f"-({code})"
+        return code, sign * value
+
+    # Sketches
+
+    @staticmethod
+    def geometry(e):
+        x = e["definition"]
+        g = x["value"] if x["kind"] == "free" else x["value"].get("solved")
+        return g or {"kind": "unread", "value": {}}
+
+    def fixed(self, e):
+        return e["definition"]["kind"] != "free"
+
+    def plane(self, s):
+        from build123d import Plane
+        r = s["plane"].get("resolved")
+        if not r:
+            raise Unsupported("the sketch's plane couldn't be read")
+        o, x, z = (tuple(round(v, 9) + 0.0 for v in xyz(r[k])) for k in ("origin", "x_axis", "z_axis"))
+        for name in ("XY", "XZ", "YZ"):  # a base plane, moved along its normal
+            p = getattr(Plane, name)
+            along = p.z_dir.dot(Plane(o).origin)
+            if (tuple(p.x_dir) == x and tuple(p.z_dir) == z) and (Plane(o).origin - p.z_dir * along).length < 1e-9:
+                return f"Plane.{name}" + (f".offset({num(along)})" if abs(along) > 1e-9 else ""), Plane(origin=o, x_dir=x, z_dir=z)
+        return "Plane(" + ", ".join(f"{k}=({', '.join(num(v) for v in t)})" for k, t in (("origin", o), ("x_dir", x), ("z_dir", z))) + ")", \
+            Plane(origin=o, x_dir=x, z_dir=z)
+
+    def new(self, kind):
+        while True:
+            self.count[kind] = self.count.get(kind, 0) + 1
+            name = f"{kind}{self.count[kind]}"
+            if name not in self.taken:
+                self.taken.add(name)
+                return name
+
+    def project_edges(self, plane):
+        """The straight and round edges of the parts so far, flat on the sketch: [(kind, key points, part, index)]."""
+        from build123d import GeomType, Vector
+        out = []
+        for i, (e, part, _) in enumerate(self.kernel._objs("edge")) if self.kernel._current and self.kernel._current["shape"] is not None else []:
+            at = lambda v: (lambda q: (q.X, q.Y))(plane.to_local_coords(Vector(v)))  # noqa: E731
+            if e.geom_type == GeomType.LINE:
+                out.append(("line", [at(e.position_at(0)), at(e.position_at(1))], part, i))
+            elif e.geom_type == GeomType.CIRCLE and abs(abs(e.normal().dot(plane.z_dir)) - 1) < 1e-6:
+                out.append(("circle" if e.is_closed else "arc", [at(e.arc_center), at(e.position_at(0)), at(e.position_at(1)), e.radius], part, i))
+        return out
+
+    def write_sketch(self, s, part):
+        import caad
+        code, plane = self.plane(s)
+        name = self.new("sk")
+        mine = [e for e in self.entities.values() if e["sketch"] == s["id"]]
+        curves = [e for e in mine if self.geometry(e)["kind"] in ("line", "circle", "arc")]
+        odd = sorted({self.geometry(e)["kind"] for e in mine} - {"line", "circle", "arc", "point"})
+        notes = [f"left out: {', '.join(odd)}"] if odd else []
+        ends = {}  # curve id -> [point entities on it]
+        for p in mine:
+            if self.geometry(p)["kind"] == "point":
+                for r in p.get("roles") or []:
+                    ends.setdefault(r.get("of"), []).append(p)
+        ref, at = {}, {}  # entity id -> code; code -> coordinates (points)
+        body, names, projected, loose = [], {}, 0, 0
+        edges = self.project_edges(plane) if any(self.fixed(e) for e in curves) else []
+        near = lambda a, b: math.dist(a, b) < TOL  # noqa: E731
+
+        def point(e, xy):  # the point of curve e at xy: an earlier one it shares, else its coordinates
+            for p in ends.get(e["id"], []):
+                if p["id"] in ref and near(at[ref[p["id"]]], xy):
+                    return ref[p["id"]]
+            return pair(xy)
+
+        def known(e, made):  # made: {"line1.start": (x, y), ...}
+            for k, xy in made.items():
+                at[k] = xy
+            for p in ends.get(e["id"], []):
+                if p["id"] not in ref:
+                    k = next((k for k, xy in made.items() if near(xy, uv(self.geometry(p)["value"]))), None)
+                    if k:
+                        ref[p["id"]] = k
+
+        for p in mine:  # the origin, projected into the sketch
+            if self.geometry(p)["kind"] == "point" and self.fixed(p) and near(uv(self.geometry(p)["value"]), (0, 0)):
+                ref[p["id"]] = "c.origin"
+                at["c.origin"] = (0, 0)
+
+        patterns, copies = [], set()
+        for con in self.constraints:
+            if con["sketch"] == s["id"] and con["relation"]["kind"] == "pattern":
+                try:
+                    patterns.append(self.sketch_pattern(con["relation"]["value"], con["id"]))
+                    copies |= {i for row in patterns[-1]["copies"] for i in row}
+                except Unsupported:
+                    pass  # its copies are drawn as they are, and it's reported below
+
+        for e in sorted((e for e in curves if e["id"] not in copies), key=lambda e: not self.fixed(e)):  # projected ones first: the rest is drawn to them
+            g = self.geometry(e)
+            k, v = g["kind"], g["value"]
+            n = names[e["id"]] = ref[e["id"]] = self.new(k)
+            draft = ", construction=True" if e.get("construction") else ""
+            if k == "line":
+                a, b = uv(v["start"]), uv(v["end"])
+                want, made = [a, b], {f"{n}.start": a, f"{n}.end": b}
+                draw = lambda: f"{n} = c.line({point(e, a)}, {point(e, b)}{draft})"  # noqa: E731, B023
+            elif k == "circle":
+                want, made = [uv(v["center"]), v["radius"]], {f"{n}.center": uv(v["center"])}
+                draw = lambda: f"{n} = c.circle({point(e, uv(v['center']))}, {num(v['radius'])}{draft})"  # noqa: E731, B023
+            else:
+                o, r = uv(v["center"]), v["radius"]
+                a, b = ((o[0] + r * math.cos(t), o[1] + r * math.sin(t)) for t in (v["start"], v["end"]))
+                if v["end"] < v["start"]:
+                    a, b = b, a
+                want, made = [o, a, b, r], {f"{n}.center": o, f"{n}.start": a, f"{n}.end": b}
+                draw = lambda: f"{n} = c.arc({point(e, o)}, {point(e, a)}, {point(e, b)}{draft})"  # noqa: E731, B023
+            if self.fixed(e):
+                hit = None
+                for ek, ew, owner, i in edges:
+                    if ek != k:
+                        continue
+                    if k == "line":
+                        same = near(ew[0], a) and near(ew[1], b) or near(ew[0], b) and near(ew[1], a)
+                    else:
+                        same = near(ew[0], want[0]) and abs(ew[3] - v["radius"]) < TOL and (k == "circle" or {*[tuple(round(q, 2) for q in x) for x in ew[1:3]]} == {tuple(round(q, 2) for q in x) for x in (a, b)})
+                    if same:
+                        got = self.kernel.select("edge", [i])["selectors"]
+                        if got and not got[0]["fragile"] and (hit is None or len(got[0]["expr"]) < len(hit[0])):
+                            hit = (got[0]["expr"], ew)
+                if hit:
+                    projected += 1
+                    body.append(f"{n} = c.project({hit[0]}, construction={bool(e.get('construction'))})")
+                    if k == "line" and near(hit[1][0], b):
+                        made = {f"{n}.start": b, f"{n}.end": a}
+                else:
+                    loose += 1
+                    body.append(f"{n} = c.{k}(" + (f"{pair(a)}, {pair(b)}" if k == "line" else f"{pair(want[0])}, {num(want[1])}" if k == "circle" else ", ".join(pair(x) for x in want[:3])) + draft + ")")
+                    body.append(f"c.fix({', '.join([f'{n}.center'] if k == 'circle' else [f'{n}.start', f'{n}.end'])})")
+                    if k == "circle":
+                        body.append(f"c.radius({n}, {num(want[1])})")
+            else:
+                body.append(draw())
+            known(e, made)
+        for pat in patterns:
+            center = next((ref[i] for i in [pat["center"]] if i in ref), "c.origin" if near(pat["at"], (0, 0)) else pair(pat["at"]))
+            n = self.new("pattern")
+            body.append(f"{n} = c.circular_pattern([{', '.join(names[i] for i in pat['seeds'])}], {pat['count']}, {center}{pat['angle']})")
+            for k, row in enumerate(pat["copies"]):
+                for j, i in enumerate(row):
+                    e, code_ = self.entities[i], f"{n}[{k}][{j}]"
+                    ref[i] = names[i] = code_
+                    known(e, {f"{code_}.{end}": turned(xy, pat["at"], pat["step"] * (k + 1)) for end in ("start", "end", "center")
+                              for xy in [at.get(f"{names[pat['seeds'][j]]}.{end}")] if xy})
+        done = {pat["id"] for pat in patterns}
+        fixed = {e["id"] for e in mine if self.fixed(e)}
+
+        wanted, dropped = [], []
+        for con in self.constraints:
+            if con["sketch"] != s["id"] or con["id"] in done:
+                continue
+            try:
+                wanted += [(line, dim) for line, dim in self.relation(con["relation"], ref, at, fixed, body)]
+            except Unsupported as e:
+                dropped.append(str(e))
+        kept, more, moved, dof = self.settle(caad, plane, body, list(dict.fromkeys(wanted)))
+        dropped += more
+        lines = [f"with BuildSketch({code}, mode=Mode.PRIVATE) as {name}:", "    with Constrained() as c:"]
+        lines += [f"        {ln}" for ln in body + kept] or ["        pass"]
+        if projected:
+            notes.append(f"{projected} projected edges follow the model")
+        if loose:
+            notes.append(f"{loose} projected lines are fixed where they were")
+        if dropped:
+            notes.append(f"{len(dropped)} constraints left out: " + "; ".join(sorted(set(dropped))[:6]))
+        if moved > TOL:
+            notes.append(f"solving moved it by {moved:.3f} mm")
+        self.sk[s["id"]] = {"name": name, "plane": plane, "code": code, "lines": names}
+        self.put(part, f"# Fusion: {self.features[s['owner']]['name']}\n" + "\n".join(lines))
+        return notes, "partly" if odd or moved > TOL else "ok"
+
+    def sketch_pattern(self, v, record):
+        """A circular sketch pattern, checked: its copies are where turning the originals puts them."""
+        layout = v["layout"]
+        if layout["kind"] != "circular" or layout["value"]["spacing"]["kind"] != "span":
+            raise Unsupported("a sketch pattern")
+        spacing, c = layout["value"]["spacing"]["value"], self.entities.get(layout["value"]["center"].get("value"))
+        if c is None or self.geometry(c)["kind"] != "point" or any(self.fixed(self.entities[i]) for i in v["seeds"]):
+            raise Unsupported("a sketch pattern")
+        (count, n), (angle, span) = self.amount(spacing["count"]), self.amount(spacing["span"])
+        n, whole, o = round(n), abs(abs(span) - 360) < 1e-9, uv(self.geometry(c)["value"])
+        step = math.radians(span / n if whole else span / max(n - 1, 1))
+        rows = [row["entities"] for row in sorted(v["instances"], key=lambda row: row["index"])]
+        if len(rows) != n - 1:
+            raise Unsupported("a sketch pattern with copies left out")
+
+        def right(rows):
+            pairs = [(k, self.geometry(self.entities[i]), self.geometry(self.entities[j])) for k, row in enumerate(rows) for i, j in zip(v["seeds"], row)]
+            return all(a["kind"] == b["kind"] and all(math.dist(turned(x, o, step * (k + 1)), y) < TOL for x, y in zip(marks(a), marks(b)))
+                       for k, a, b in pairs)
+        if not right(rows):
+            rows = rows[::-1]  # numbered clockwise: all the way round it's the same pattern
+            if not whole or not right(rows):
+                raise Unsupported("a sketch pattern whose copies aren't where they'd be")
+        return {"id": record, "seeds": v["seeds"], "copies": rows, "center": c["id"], "at": o, "count": count, "step": step,
+                "angle": "" if whole else f", {angle}"}
+
+    def relation(self, rel, ref, at, fixed, body):
+        """A decoded constraint as [(code, is a dimension)]; Unsupported when CAAD has no counterpart."""
+        k, v = rel["kind"], rel["value"]
+
+        def item(o):
+            if isinstance(o, str):
+                o = {"kind": "entity", "value": o}
+            if o["kind"] == "frame":
+                axis = {"origin": "c.origin", "x_axis": "c.x_axis", "y_axis": "c.y_axis"}.get(o["value"])
+                if axis:
+                    return axis, "point" if o["value"] == "origin" else "line", None, True
+            e = self.entities.get(o.get("value")) if o["kind"] == "entity" else None
+            if e is None:
+                raise Unsupported(f"{k}: refers to something unread")
+            g = self.geometry(e)
+            if e["id"] not in ref:
+                if g["kind"] != "point":
+                    raise Unsupported(f"{k}: on a {g['kind']}")
+                xy = uv(g["value"])
+                n = ref[e["id"]] = self.new("point")
+                at[n] = xy
+                body.append(f"{n} = c.point({num(xy[0])}, {num(xy[1])}{', construction=True' if e.get('construction') or self.fixed(e) else ''})")
+                if self.fixed(e):
+                    body.append(f"c.fix({n})")
+            return ref[e["id"]], g["kind"], g["value"], e["id"] in fixed
+
+        def two(a, b):
+            a, b = item(a), item(b)
+            return (a, b) if a[1] == "point" or b[1] != "point" else (b, a)
+        if k in ("coincident", "concentric"):
+            a, b = two(v["a"], v["b"])
+            if a[3] and b[3]:
+                return []
+            center = lambda x: f"{x[0]}.center" if x[1] in ("circle", "arc") else x[0]  # noqa: E731
+            if k == "concentric":
+                return [] if center(a) == center(b) else [(f"c.coincident({center(a)}, {center(b)})", False)]
+            if b[1] == "point":
+                return [] if a[0] == b[0] else [(f"c.coincident({a[0]}, {b[0]})", False)]
+            if a[1] == "point":
+                return [] if a[0].split(".")[0] == b[0] else [(f"c.on({a[0]}, {b[0]})", False)]
+            if a[1] == b[1] == "line":
+                k = "collinear"
+            else:
+                raise Unsupported(f"coincident {a[1]} and {b[1]}")
+        if k == "collinear":
+            a, b = item(v["a"]), item(v["b"])
+            if a[3] and b[3]:
+                return []
+            a, b = (b, a) if b[3] else (a, b)
+            return [(f"c.on({b[0]}.start, {a[0]})", False), (f"c.on({b[0]}.end, {a[0]})", False)]
+        if k in ("horizontal", "vertical"):
+            got = [item(v[x]) for x in ("a", "b") if v.get(x)]
+            return [] if all(g[3] for g in got) else [(f"c.{k}({', '.join(g[0] for g in got)})", False)]
+        if k in ("parallel", "perpendicular", "tangent"):
+            a, b = item(v["a"]), item(v["b"])
+            return [] if a[3] and b[3] else [(f"c.{k}({a[0]}, {b[0]})", False)]
+        if k == "equal":
+            got = [item(m) for m in v["members"]]
+            if len({g[1] == "line" for g in got}) > 1 or any(g[1] == "point" for g in got):
+                raise Unsupported("equal: mixed shapes")
+            return [] if all(g[3] for g in got) else [(f"c.equal({', '.join(g[0] for g in got)})", False)]
+        if k == "midpoint":
+            p, line = item(v["point"]), item(v["of"])
+            if line[1] != "line":
+                raise Unsupported("midpoint of an arc")
+            return [(f"c.midpoint({p[0]}, {line[0]})", False)]
+        if k == "native" and v["kind"] == "f3d:midpoint":
+            p, line = two(*v["operands"][:2])
+            if p[1] == "point" and line[1] == "line":
+                return [(f"c.midpoint({p[0]}, {line[0]})", False)]
+        if k == "symmetric":
+            a, b, about = item(v["a"]), item(v["b"]), item(v["about"])
+            if a[1] != b[1]:
+                raise Unsupported("symmetric: different shapes")
+            if a[1] == "point":
+                return [(f"c.symmetric({a[0]}, {b[0]}, {about[0]})", False)]
+            if a[1] == "circle":
+                return [(f"c.symmetric({a[0]}.center, {b[0]}.center, {about[0]})", False), (f"c.equal({a[0]}, {b[0]})", False)]
+            if about[1] != "line" or not about[2]:
+                raise Unsupported("symmetric about this")
+            p, q = uv(about[2]["start"]), uv(about[2]["end"])
+            dx, dy = q[0] - p[0], q[1] - p[1]
+            def image(z):
+                t = ((z[0] - p[0]) * dx + (z[1] - p[1]) * dy) / (dx * dx + dy * dy)
+                return (2 * (p[0] + t * dx) - z[0], 2 * (p[1] + t * dy) - z[1])
+            straight = math.dist(image(at[f"{a[0]}.start"]), at[f"{b[0]}.start"]) < TOL
+            other = ("start", "end") if straight else ("end", "start")
+            return [(f"c.symmetric({a[0]}.{x}, {b[0]}.{y}, {about[0]})", False) for x, y in zip(("start", "end"), other)] + \
+                ([(f"c.symmetric({a[0]}.center, {b[0]}.center, {about[0]})", False)] if a[1] == "arc" else [])
+        if k == "fixed":
+            a = item(v["of"])
+            ends = {"point": [a[0]], "line": [f"{a[0]}.start", f"{a[0]}.end"], "circle": [f"{a[0]}.center"], "arc": [f"{a[0]}.start", f"{a[0]}.end"]}[a[1]]
+            return [] if a[3] else [(f"c.fix({', '.join(ends)})", False)]
+        if k == "radial":
+            a = item(v["of"])
+            code, value = self.amount(v["value"])
+            if value < 0:
+                code = self.amount(v["value"], -1)[0]
+            return [(f"c.{'diameter' if v.get('measure') == 'diameter' else 'radius'}({a[0]}, {code})", True)]
+        if k == "distance":
+            a, b = two(v["a"], v["b"])
+            code, value = self.amount(v["value"])
+            if value < 0:
+                code, value = self.amount(v["value"], -1)
+            along = (v.get("along") or {}).get("kind", "aligned")
+            for i in (0, 1):  # a round item is measured from its centre
+                if (a, b)[i][1] in ("circle", "arc"):
+                    x = ((a, b)[i][0] + ".center", "point", None, (a, b)[i][3])
+                    a, b = (x, b) if i == 0 else (a, x)
+            if a[1] == "line":
+                a = (f"{a[0]}.start", "point", None, a[3])
+            if b[1] == "line":
+                return [(f"c.distance({a[0]}, {b[0]}, {code})", True)]
+            if along == "aligned":
+                same = a[0].rsplit(".", 1)
+                if a[0].split(".")[0] == b[0].split(".")[0] and len(same) == 2 and {a[0].rsplit(".")[-1], b[0].rsplit(".")[-1]} == {"start", "end"}:
+                    return [(f"c.length({same[0]}, {code})", True)]
+                return [(f"c.distance({a[0]}, {b[0]}, {code})", True)]
+            i = {"horizontal": 0, "vertical": 1, "u": 0, "v": 1}.get(along)
+            if i is None:
+                raise Unsupported(f"a distance along {along}")
+            a, b = (a, b) if at[a[0]][i] <= at[b[0]][i] else (b, a)
+            return [(f"c.{'hv'[i]}distance({a[0]}, {b[0]}, {code})", True)]
+        if k == "angle":
+            a, b = item(v["a"]), item(v["b"])
+            return [(f"c.angle({a[0]}, {b[0]}, {self.amount(v['value'])[0]})", True)]
+        if k == "offset":
+            out = []
+            code, value = self.amount(v["distance"])
+            if value < 0:
+                code = self.amount(v["distance"], -1)[0]
+            for p, q in v["pairs"]:
+                a, b = item(p), item(q)
+                if a[1] == b[1] == "line":
+                    out += [(f"c.parallel({a[0]}, {b[0]})", False), (f"c.distance({b[0]}.start, {a[0]}, {code})", True)]
+                else:
+                    raise Unsupported("offset of an arc")
+            return out
+        raise Unsupported({"pattern": "a sketch pattern (its copies are drawn, not linked)"}.get(k, f"{k} {v.get('kind', '') if isinstance(v, dict) else ''}".strip()))
+
+    def settle(self, caad, plane, body, wanted):
+        """The constraints the solver agrees with at the geometry as decoded: (kept, reasons for the rest, how far
+        solving moved a point, degrees of freedom left)."""
+        env = {**self.kernel._env(), **{n: self.value(self.params[i]) for i, n in self.user.items()}}
+        wanted = sorted(wanted, key=lambda w: not w[1])  # dimensions first: when two say the same, the size stays
+        dropped = []
+        while True:
+            c = caad.Constrained()
+            c._line, c._plane = 0, plane
+            env["c"] = c
+            for line in body:
+                exec(line, env)
+            fixed = len(c._constraints)
+            owner = {}
+            entities = None
+            for i, (line, _) in enumerate(wanted):
+                first = len(c._constraints)
+                try:
+                    exec(line, env)
+                except (TypeError, ValueError, AttributeError) as e:
+                    dropped.append(f"{line} ({e})")
+                    wanted.pop(i)
+                    break
+                for con in c._constraints[first:]:
+                    owner[con[0]["id"]] = i
+            else:
+                entities = c._by_id()
+                off = {owner[con[0]["id"]] for con in c._constraints[fixed:] if caad._residual(con[0], entities) > TOL}
+                if off:
+                    dropped += [f"{wanted[i][0]} (the drawing doesn't satisfy it)" for i in off]
+                    wanted = [w for i, w in enumerate(wanted) if i not in off]
+                    continue
+                start = {e.id: (e.x, e.y) for e in c._entities if isinstance(e, caad.Point)}
+                r = caad._solver()(c._primitives())
+                bad = [owner[i] for i in r["conflicting"] if i in owner]
+                if not bad:
+                    bad = [owner[i] for i in r["redundant"] if i in owner]
+                    if bad:  # already said by the others: leaving it out loses nothing
+                        geometric = [i for i in bad if not wanted[i][1]]
+                        i = max(geometric or bad)
+                        if wanted[i][1]:
+                            dropped.append(f"{wanted[i][0]} (already implied)")
+                        wanted.pop(i)
+                        continue
+                if bad:
+                    i = max(bad)
+                    dropped.append(f"{wanted[i][0]} (conflicts)")
+                    wanted.pop(i)
+                    continue
+                if r["status"] not in (0, 1):
+                    if not wanted:
+                        raise Unsupported("its geometry can't be solved")
+                    dropped.append(f"{wanted.pop()[0]} (can't be solved)")
+                    continue
+                moved = max([math.dist(start[p["id"]], (p["x"], p["y"])) for p in r["primitives"] if p["id"] in start] or [0])
+                return [w[0] for w in wanted], dropped, moved, r["dof"]
+
+    # Regions and bodies
+
+    def region(self, reg):
+        """The decoded region as a face in the sketch's coordinates."""
+        from build123d import Edge, Face, Plane, Wire
+
+        def edge(m):
+            g = self.geometry(self.entities[m["entity"]])
+            k, v, part = g["kind"], g["value"], m.get("fragment")
+            if k == "line":
+                return Edge.make_line(*((uv(x) for x in part["ends"]) if part else (uv(v["start"]), uv(v["end"]))))
+            if k not in ("circle", "arc"):
+                raise Unsupported(f"its profile has a {k}")
+            o = uv(v["center"])
+            if k == "circle" and not part:
+                return Edge.make_circle(v["radius"], Plane(o))
+            s, t = (math.atan2(p[1] - o[1], p[0] - o[0]) for p in map(uv, part["ends"])) if part else (v["start"], v["end"])
+            while t <= s + 1e-9:
+                t += 2 * math.pi
+            return Edge.make_circle(v["radius"], Plane(o), math.degrees(s), math.degrees(t))
+
+        def wire(loop):
+            ws = Wire.combine([edge(m) for m in loop], tol=TOL)
+            if len(ws) != 1 or not ws[0].is_closed:
+                raise Unsupported("its profile's outline isn't closed")
+            return ws[0]
+        return Face(wire(reg["outer"]), [wire(h) for h in reg.get("holes") or []])
+
+    def profile(self, ref):
+        """(sketch record, code) of the sketch regions a feature uses."""
+        import caad
+        got = picks(ref)
+        if any(p["target"]["kind"] != "sketch_region" for p in got):
+            raise Unsupported("its profile isn't a sketch region")
+        ids = {p["target"]["value"]["sketch"] for p in got}
+        if len(ids) != 1 or next(iter(ids)) not in self.sk:
+            raise Unsupported("its sketch wasn't imported" if len(ids) == 1 else "it uses several sketches at once")
+        sk = self.sk[ids.pop()]
+        faces = [self.region(p["target"]["value"]["region"]) for p in got]
+        areas = caad._sketch_areas(self.kernel._current["ns"][sk["name"]])
+        chosen, total = [], 0
+        for a in areas:
+            p = caad._region_point(a)
+            if any(caad._inside(caad._rings(f), *p) for f in faces):
+                chosen.append(p)
+                total += a.area
+        want = sum(f.area for f in faces)
+        if abs(total - want) > max(1e-3 * want, 1e-3):
+            raise Unsupported(f"its profile has an area of {want:.2f} mm² in Fusion and {total:.2f} here")
+        if len(chosen) == len(areas) == 1:
+            return sk, f"{sk['name']}.sketch"
+        return sk, f"regions({sk['name']}, {', '.join(pair(p) for p in chosen)})"
+
+    def keys(self, shape, floor=0.02):
+        """The final bodies this solid (still) holds, by overlap."""
+        out = {}
+        for k, f in self.finals.items():
+            v = overlap(shape, f)
+            if v > floor * min(shape.volume, f.volume):
+                out[k] = v
+        return out
+
+    def resolved(self, ref):
+        return {r["value"] for p in picks(ref) for r in p.get("resolved") or [] if r["kind"] == "body"}
+
+    def targets(self, bodies):
+        """The parts a feature's chosen bodies are now."""
+        hit = [p for p, held in self.parts.items() if held & bodies]
+        return hit or (list(self.parts) if len(self.parts) == 1 else [])
+
+    def add_part(self, held):
+        first = min(held, key=lambda k: list(self.finals).index(k)) if held else None
+        name = py_name(self.body_names.get(first) or (self.name if len(self.finals) == 1 else None), self.taken, "body")
+        self.parts[name] = set(held)
+        return name
+
+    # Steps
+
+    def boolean(self, out, code, tool, name):
+        """Write `code` (a call without its closing bracket) for each part it changes, or for new parts."""
+        b = out["boolean"]
+        op = (b.get("op") or b)["kind"]
+        tag = f"# Fusion: {name}\n"
+        if op in ("new_body", "new_component"):
+            for s in ([tool] if len(tool.solids()) == 1 else [tool]):
+                self.put(self.add_part(set(self.keys(s))), f"{tag}{code})")
+            return
+        if op not in OPS:
+            raise Unsupported(f"the operation {op}")
+        targets = b.get("targets") or {}
+        hit = self.targets(self.resolved(targets)) if targets.get("kind") == "selected" else list(self.parts)
+        shapes = self.shapes()
+        hit = [p for p in hit if p in shapes and (overlap(shapes[p], tool) > 1e-6 or op == "join" and touching(shapes[p], tool))]
+        if not hit:
+            raise Unsupported("it doesn't touch any of its bodies")
+        if op == "join" and len(hit) > 1:
+            first, *rest = hit
+            self.put(first, f"{tag}{code})")
+            for p in rest:
+                self.put(first, f"add({p}.part)")
+                raise Unsupported("it joins several bodies into one")
+            return
+        for p in hit:
+            self.put(p, f"{tag}{code}{', mode=' + OPS[op] if OPS[op] else ''})")
+
+    def extrude(self, v, name):
+        from build123d import Location, Solid
+        sk, profile = self.profile(v["profile"])
+        if (v.get("direction") or {}).get("kind") != "profile_normal":
+            raise Unsupported("it isn't along its sketch's normal")
+        if v["origin"]["kind"] not in ("profile_plane", "offset"):
+            raise Unsupported(f"it starts at {v['origin']['kind']}")
+        if v.get("draft") or v.get("taper"):
+            raise Unsupported("it has a taper")
+        if (v["output"].get("body") or {}).get("kind", "solid") != "solid" or v.get("thin"):
+            raise Unsupported("it makes a thin wall or a surface")
+        sign = -1 if (v["direction"].get("reversed") or {}).get("value") else 1
+        span = v["span"]
+        if span["kind"] == "symmetric" or span["kind"] != "between":
+            raise Unsupported(f"its extent is {span['kind']}")
+        through = span["end"]["kind"] == "through_all" and span["start"]["kind"] == "at_origin"
+        if span["end"]["kind"] != "amount" and not through:
+            raise Unsupported(f"it ends at {span['end']['kind']}")
+        size = sum(p.bounding_box().diagonal for p in self.shapes().values()) + sk["plane"].origin.length if through else 0
+        end, b = (None, sign * size) if through else self.amount(span["end"]["value"], sign)
+        start, a = "0", 0.0
+        if span["start"]["kind"] == "amount":  # a second side, measured the other way: -5 starts 5 mm along
+            start, a = self.amount(span["start"]["value"], -sign)
+        elif span["start"]["kind"] != "at_origin":
+            raise Unsupported(f"it starts at {span['start']['kind']}")
+        if v["origin"]["kind"] == "offset":
+            raise Unsupported("it starts at an offset")
+        import caad
+        sketch = eval(profile, {**self.kernel._env(), "regions": caad.regions})
+        z = sk["plane"].z_dir
+        if abs(a) > 1e-9:
+            shift = [num(q) if abs(q) not in (0, 1) else "0" if q == 0 else start if q > 0 else (start[1:] if start.startswith("-") else f"-{start}" if start.replace(".", "").isalnum() else f"-({start})")
+                     for q in (z.X, z.Y, z.Z)] if all(abs(abs(q) - round(abs(q))) < 1e-9 for q in z) else [num(q * a) for q in z]
+            profile = f"{profile}.moved(Location(({', '.join(shift)})))"
+            sketch = sketch.moved(Location(z * a))
+            end = num(b - a) if re.fullmatch(r"-?[\d.]+", end) and re.fullmatch(r"-?[\d.]+", start) else f"{end} - ({start})"
+        solids = [Solid.extrude(f, z * (b - a)) for f in sketch.faces()]
+        tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
+        far = f"until=Until.LAST, dir={'-' if sign < 0 else ''}{sk['name']}.sketch.faces()[0].normal_at()"
+        self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={end}'}", tool, name)
+
+    def edge_picks(self, sets):
+        """[(part, [edge index], size)] of a fillet's or chamfer's edge sets, found on the model as it is now."""
+        from build123d import Vertex
+        every = self.kernel._objs("edge")
+        out = []
+        for s in sets:
+            found = {}
+            for p in picks(s["edges"]):
+                w = p.get("witness")
+                if not w:
+                    raise Unsupported("one of its edges couldn't be read")
+                q = Vertex(*xyz(w["point"]))
+                near = [(e.distance_to(q), i, part) for i, (e, part, _) in enumerate(every)]
+                best = [n for n in near if n[0] < TOL]
+                ends = [Vertex(*xyz(x)) for x in w.get("endpoints") or []]
+                best = [n for n in best if all(every[n[1]][0].distance_to(x) < TOL for x in ends)]
+                if len(best) != 1:
+                    raise Unsupported(f"{'none' if not best else len(best)} of the edges here match one of its edges")
+                found.setdefault(best[0][2], []).append(best[0][1])
+            out += [(part, sorted(set(ix)), s) for part, ix in found.items()]
+        return out
+
+    def rounded(self, v, name, kind):
+        key = {"fillet": "radius", "chamfer": "length"}[kind]
+        written = []
+        for part, ix, s in self.edge_picks(v["sets"]):
+            size = s["size"]
+            if size["kind"] not in ("distance", "radius", "constant", "equal_distance"):
+                raise Unsupported(f"its size is {size['kind']}")
+            written.append((part, f"# Fusion: {name}\n{kind}({self.kernel.select('edge', ix)['selectors'][0]['expr']}, {key}={self.amount(size['value'])[0]})"))
+        for part, code in written:
+            self.put(part, code)
+
+    def pattern(self, v, name):
+        from build123d import Plane
+        layout = v["layout"]
+        if layout["kind"] != "mirror" or v["seeds"]["kind"] != "bodies":
+            raise Unsupported(f"a {layout['kind']} pattern of {v['seeds']['kind']}")
+        r = layout["value"]["plane"].get("resolved")
+        if not r:
+            raise Unsupported("its mirror plane couldn't be read")
+        o, n = Plane(xyz(r["origin"])).origin, Plane(origin=(0, 0, 0), z_dir=xyz(r["normal"])).z_dir
+        code = None
+        for base in ("XY", "XZ", "YZ"):
+            p = getattr(Plane, base)
+            if abs(abs(p.z_dir.dot(n)) - 1) < 1e-9:
+                d = p.z_dir.dot(o)
+                code = f"Plane.{base}" + (f".offset({num(d)})" if abs(d) > 1e-9 else "")
+        code = code or f"Plane(origin=({', '.join(num(q) for q in o)}), z_dir=({', '.join(num(q) for q in n)}))"
+        hit = self.targets(self.resolved(v["seeds"]["bodies"]))
+        if not v["seeds"].get("join") or len(hit) != 1:
+            raise Unsupported("it makes separate bodies")
+        self.put(hit[0], f"# Fusion: {name}\nmirror(about={code})")
+        self.run()
+        self.parts[hit[0]] |= set(self.keys(self.shapes()[hit[0]]))
+
+    def split(self, v, name):
+        from build123d import Keep, Plane
+        if v["mode"]["kind"] != "by_tools" or v["mode"]["tools"]["kind"] != "geometry" or (v["mode"].get("kept") or {}).get("kind") != "all":
+            raise Unsupported("this kind of split")
+        hit = self.targets(self.resolved(v["mode"]["targets"]))
+        if len(hit) != 1:
+            raise Unsupported("its body couldn't be told apart")
+        old, whole = hit[0], self.shapes()[hit[0]]
+        planes = []
+        for p in picks(v["mode"]["tools"]["tools"]):
+            e = self.entities.get(p["target"].get("value")) if p["target"]["kind"] == "sketch_entity" else None
+            if e is None or self.geometry(e)["kind"] != "line" or e["sketch"] not in self.sk:
+                raise Unsupported("its tool isn't a sketch line")
+            sk, g = self.sk[e["sketch"]], self.geometry(e)["value"]
+            a, b = (sk["plane"].from_local_coords((*uv(g[k]), 0)) for k in ("start", "end"))
+            line = sk["lines"][e["id"]]
+            ln = self.kernel._current["ns"].get(line)
+            if ln is not None and math.dist((ln.start.x, ln.start.y), uv(g["start"])) > TOL:
+                a, b = b, a
+            planes.append((f"plane_through({sk['name']}, {line})", Plane(a, x_dir=b - a, z_dir=(b - a).cross(sk["plane"].z_dir))))
+        pieces = [(s, ()) for s in whole.solids()]
+        for i, (_, plane) in enumerate(planes):
+            pieces = [(q, sides + (side,)) for s, sides in pieces for side in ("TOP", "BOTTOM") for q in solids_of(s.split(plane, getattr(Keep, side)))]
+        groups = {}  # final body with the most of it -> pieces: what Fusion made of the split
+        lineage = {}
+        order = list(self.finals)
+        for s, sides in pieces:
+            held = self.keys(s)
+            if not held:
+                raise Unsupported("a piece isn't in any finished body")
+            k = min(held, key=order.index)
+            groups.setdefault(k, []).append((s, sides))
+            lineage.setdefault(k, set()).update(held)
+        if len(groups) < 2:
+            raise Unsupported("the pieces couldn't be told apart")
+        main = min(groups, key=order.index)
+        tag = f"# Fusion: {name}"
+        sides = {k: {x[1] for x in g} for k, g in groups.items()}
+        cut = lambda which: "\n".join(f"split(bisect_by={code}, keep=Keep.{side})" for (code, _), side in zip(planes, which))  # noqa: E731
+        others = [k for k in groups if k != main]
+        new = {k: self.add_part(lineage[k]) for k in others}
+        self.parts[old] = lineage[main]
+        if len(sides[main]) == 1 and len(others) == 1:  # the old part is one side of every plane; the new one is the rest
+            self.put(new[others[0]], f"{tag}: a new body\nadd({old}.part)")
+            for line in cut(next(iter(sides[main]))).split("\n"):
+                self.put(old, f"{tag}\n{line}")
+            self.put(new[others[0]], f"{tag}\nadd({old}.part, mode=Mode.SUBTRACT)")
+        elif all(len(x) == 1 for x in sides.values()) and len({next(iter(sides[k])) for k in others}) == 1 and sides[main] != sides[others[0]]:
+            first = new[others[0]]  # the pieces on the other side, then each apart
+            self.put(first, f"{tag}: a new body\nadd({old}.part)")
+            for line in cut(next(iter(sides[others[0]]))).split("\n"):
+                self.put(first, f"{tag}\n{line}")
+            for k in others[1:]:
+                self.run()
+                far = self.apart(first, groups[k])
+                self.put(new[k], f"{tag}: a new body\nadd({far})")
+                self.put(first, f"{tag}\nadd({new[k]}.part, mode=Mode.SUBTRACT)")
+            for line in cut(next(iter(sides[main]))).split("\n"):
+                self.put(old, f"{tag}\n{line}")
+        else:
+            raise Unsupported("it splits the body in a way CAAD can't write yet")
+
+    def apart(self, part, group):
+        """Code for one of a part's separate solids."""
+        if len(group) != 1:
+            raise Unsupported("a new body has several pieces")
+        solids = self.shapes()[part].solids()
+        c = group[0][0].center()
+        for axis, at in (("X", c.X), ("Y", c.Y), ("Z", c.Z)):
+            mids = [getattr(s.center(), axis) for s in solids]
+            if all(at <= m + 1e-6 for m in mids) and sum(abs(m - at) < 1e-6 for m in mids) == 1:
+                return f"{part}.solids().sort_by(Axis.{axis})[0]"
+            if all(at >= m - 1e-6 for m in mids) and sum(abs(m - at) < 1e-6 for m in mids) == 1:
+                return f"{part}.solids().sort_by(Axis.{axis})[-1]"
+        raise Unsupported("the new bodies can't be told apart")
+
+    def insert(self, v, name):
+        occ = self.occurrences[v["occurrence"]]
+        child = self.components.get(occ["prototype"])
+        if not child or not child.parts:
+            raise Unsupported("the inserted component wasn't imported")
+        self.imported = getattr(self, "imported", set())
+        for part in child.parts:
+            local = py_name(f"{part}_1", self.taken)
+            self.imported.add((child.name, part))
+            self.taken.add(part)
+            self.put(local, f"# Fusion: {name}\ninsert({part}.part)")
+            self.put(None, f"place({local}, {location(occ['transform'])})")
+            self.parts[local] = set()
+            self.placed[v["occurrence"]] = (local, occ["transform"])
+
+    def joint(self, v, name):
+        """A revolute joint between an inserted component and this design: a mate, checked against where Fusion has it."""
+        from build123d import GeomType, Plane
+        motion = v["kind"]["value"].get("motion") or {} if v["kind"]["kind"] == "motion" else {}
+        if motion.get("kind") != "revolute":
+            raise Unsupported(f"a {motion.get('kind', 'rigid')} joint; the part is placed where Fusion has it")
+        ends = []
+        for c in v["connectors"]:
+            seen = [o["occurrence"]["value"] for i in c["inputs"] for p in picks(i["reference"]["value"])
+                    for o in (p.get("context") or {}).get("value") or []]
+            r = c.get("resolved")
+            if not r or len(seen) > 1 or seen and seen[0] not in self.placed:
+                raise Unsupported("one of its sides couldn't be read; the part is placed where Fusion has it")
+            ends.append((seen[0] if seen else None, Plane(origin=xyz(r["origin"]), z_dir=xyz(r["z_axis"]))))
+        if [e[0] is None for e in ends].count(True) != 1:
+            raise Unsupported("it doesn't join an inserted part to this design; the part is placed where Fusion has it")
+        ends.sort(key=lambda e: e[0] is not None)
+        (_, here), (occurrence, there) = ends
+        local, want = self.placed[occurrence]
+
+        def edges(frame, mine):
+            for i, (e, part, _) in enumerate(self.kernel._objs("edge")):
+                if mine(part) and e.geom_type == GeomType.CIRCLE and e.is_closed and (e.arc_center - frame.origin).length < TOL \
+                        and abs(abs(e.normal().dot(frame.z_dir)) - 1) < 1e-6:
+                    yield self.kernel.select("edge", [i])["selectors"][0]["expr"]
+        row = next(b for b in self.blocks if b[0] is None and b[1][0].startswith(f"place({local}, "))
+        self.blocks.remove(row)
+        mate = py_name(name, self.taken, "joint")
+        off = abs(v["kind"]["value"]["offset"]["z"].get("value", 0))
+        for a in edges(here, lambda p: p not in {x[0] for x in self.placed.values()}):
+            for b in edges(there, lambda p: p == local):
+                for o in dict.fromkeys((off, -off)):
+                    for flip in ("", ", flip=True"):
+                        self.blocks.append([None, [f"# Fusion: {name}\n{mate} = revolute({a}, {b}{f', offset={num(o)}' if o else ''}{flip})"]])
+                        at = self.run()["assembly"]
+                        got = placed_at(at, local)
+                        if got and all(abs(x - y) < 1e-3 for p, q in zip(got, want) for x, y in zip(p, q)):
+                            return
+                        self.blocks.pop()
+        raise Unsupported("no round edges here give the same position; the part is placed where Fusion has it")
+
+    def step(self, f):
+        o = f["definition"]["operation"]
+        if (f.get("suppressed") or {}).get("value"):
+            raise Unsupported("it's suppressed in Fusion, so it isn't built")
+        kind, v = o["kind"], o.get("value")
+        if kind == "extrude":
+            self.extrude(v, f["name"])
+        elif kind in ("fillet", "chamfer"):
+            self.rounded(v, f["name"], kind)
+        elif kind == "pattern":
+            self.pattern(v, f["name"])
+        elif kind == "split":
+            self.split(v, f["name"])
+        elif kind == "place":
+            self.insert(v, f["name"])
+        elif kind == "datum":
+            return ["a construction plane, axis or point: not written, what uses it has its position"]
+        elif kind == "joint":
+            self.joint(v, f["name"])
+        else:
+            raise Unsupported(f"CAAD's importer doesn't know this kind of step yet ({kind})")
+
+    def write(self, timeline):
+        self.write_parameters()
+        pending = []  # sketches before the first body: they go into its block
+        first = None
+        for member in timeline:
+            f = self.features.get(member.get("value"))
+            if f is None:
+                continue
+            try:
+                if f["id"] in self.sketch_of:
+                    if first is None:
+                        first = self.add_part({next(iter(self.finals))} if self.finals else set())
+                    got = []
+                    part = self.blocks[-1][0] if self.blocks and self.blocks[-1][0] in self.parts else first
+                    self.attempt(lambda: got.append(self.write_sketch(self.sketch_of[f["id"]], part)))
+                    self.steps.append((f["name"], got[0][1], got[0][0]))
+                else:
+                    if first and not pending and f["definition"]["operation"]["kind"] != "datum":
+                        pending.append(f)
+                        held = self.parts.pop(first)
+                        self.taken.discard(first)
+                        try:
+                            self.attempt(lambda: self.step(f))
+                        except Exception:
+                            self.parts[first] = held
+                            self.taken.add(first)
+                            pending.clear()
+                            raise
+                    else:
+                        said = []
+                        self.attempt(lambda: said.extend(self.step(f) or []))
+                        self.steps.append((f["name"], "partly" if said else "ok", said))
+                        continue
+                    self.steps.append((f["name"], "ok", []))
+            except Unsupported as e:
+                self.steps.append((f["name"], "missing", [str(e)]))
+            except Exception as e:  # noqa: BLE001 - a record of a shape not met before: the rest still comes across
+                self.steps.append((f["name"], "missing", [f"the importer failed on it ({type(e).__name__}: {str(e)[:150]})"]))
+        return self
+
+    def compare(self):
+        """[(part, volume here, Fusion's volume, same)] for the finished bodies."""
+        if not self.blocks:
+            return [(self.body_names.get(k) or "a body", 0.0, f.volume, False) for k, f in self.finals.items()]
+        self.run()
+        shapes, out = self.shapes(), []
+        for part, held in self.parts.items():
+            shape = shapes.get(part)
+            for k in sorted(held, key=list(self.finals).index)[:1] if shape is not None else []:
+                f = self.finals[k]
+                a, b = shape.bounding_box(), f.bounding_box()
+                same = abs(shape.volume - f.volume) < MATCH * f.volume and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
+                out.append((part, shape.volume, f.volume, same and overlap(shape, f) > (1 - MATCH) * f.volume))
+        for k in set(self.finals) - {k for held in self.parts.values() for k in held}:
+            out.append((self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False))
+        return out
+
+
+def solids_of(r):
+    if r is None:
+        return []
+    return [q for x in r for q in solids_of(x)] if isinstance(r, (list, tuple)) else list(r.solids())
+
+
+def overlap(a, b):
+    x, y = a.bounding_box(), b.bounding_box()
+    if any(p > q for p, q in zip((*x.min, *y.min), (*y.max, *x.max))):
+        return 0.0
+    if same_solid(a, b):  # OpenCascade can find nothing in common between two solids whose every face coincides
+        return a.volume
+    return sum(s.volume for s in solids_of(a.intersect(b)))
+
+
+def same_solid(a, b):
+    x, y = a.bounding_box(), b.bounding_box()
+    return abs(a.volume - b.volume) < 1e-6 * b.volume and abs(a.area - b.area) < 1e-6 * b.area and (a.center() - b.center()).length < 1e-4 \
+        and all(abs(p - q) < 1e-3 for p, q in zip((*x.min, *x.max), (*y.min, *y.max)))
+
+
+def touching(a, b):
+    """Share some area: enough to become one body."""
+    if a.distance_to(b) > 1e-6:
+        return False
+    return a.fuse(b).area < a.area + b.area - 1e-6
+
+
+def placed_at(assembly, part):
+    """The rows of a part's 3 × 4 transform in the kernel's result."""
+    m = ((assembly or {}).get("placements") or {}).get(part)
+    return [m[i:i + 4] for i in (0, 4, 8)] if m else None
+
+
+def location(m):
+    """A decoded transform (rows of a 3 × 4 matrix) as a Location in code."""
+    from build123d import Plane
+    p = Plane(origin=[r[3] for r in m], x_dir=[r[0] for r in m], z_dir=[r[2] for r in m]).location
+    at, turn = tuple(p.position), tuple(p.orientation)
+    return f"Location(({', '.join(num(q) for q in at)})" + (f", ({', '.join(num(q) for q in turn)})" if any(abs(q) > 1e-9 for q in turn) else "") + ")"
+
+
+# --- A whole file ----------------------------------------------------------------------------------
+
+def convert(kernel, doc, step, name):
+    """{file name: source} and the designs, components first."""
+    from build123d import import_step
+    with tempfile.NamedTemporaryFile(suffix=".step") as f:
+        f.write(step)
+        f.flush()
+        solids = list(import_step(f.name).solids())
+    bodies = [b for b in doc["geometry"]["bodies"] if b["kind"] == "solid"]
+    if len(bodies) != len(solids):
+        raise SystemExit(f"cadmpeg wrote {len(solids)} bodies of {len(bodies)}")
+    solid = dict(zip([b["id"] for b in bodies], solids))
+    root = next((p["id"] for p in doc["model"]["product_definitions"] if p["id"].endswith("#root")), None)
+    scopes = [p["id"] for p in doc["model"]["product_definitions"]]
+    scope_of = {f["id"]: scope(f["id"], scopes, root) for f in doc["design"]["features"]}
+    timelines = {}
+    for c in doc["design"]["containers"]:
+        members = c["value"].get("members") or []
+        s = next((scope_of[m["value"]] for m in members if m.get("value") in scope_of), None)
+        if s and c["value"].get("kind") == "timeline":
+            timelines.setdefault(s, []).extend(members)
+    products = {p["id"]: p for p in doc["model"]["product_definitions"]}
+    done, files, taken = {}, {}, set()
+    for s in sorted(timelines, key=lambda s: s == root):
+        product = products.get(s) or {}
+        title = product.get("name") or next((f["name"].removeprefix("Component Insert ").rsplit(":", 1)[0] for f in doc["design"]["features"]
+                                             if f["definition"]["operation"]["kind"] == "place" and doc_occurrence(doc, f) == s), None)
+        own = py_name(name if s == root else title, taken, "design")
+        mine = {b["id"]: b for b in bodies if scope(b["id"], scopes, root) == s}
+        at = next((o["transform"] for o in doc["model"]["occurrences"] if o["prototype"] == s), None)
+        if at:  # the STEP file has it where the assembly puts it; its own design has it where it was drawn
+            from build123d import Plane
+            back = Plane(origin=[row[3] for row in at], x_dir=[row[0] for row in at], z_dir=[row[2] for row in at]).location.inverse()
+            solid |= {k: solid[k].moved(back) for k in mine}
+        kernel.set_project({f"designs/{n}.py": src for n, src in files.items()} | {"pyproject.toml": "[tool.caad]\nformat = 1\n"})
+        d = done[s] = Design(kernel, doc, s, own, {k: solid[k] for k in mine}, mine, done)
+        d.write(timelines[s])
+        d.result = d.compare()
+        files[own] = d.source()
+    return files, list(done.values())
+
+
+def doc_occurrence(doc, f):
+    want = f["definition"]["operation"]["value"].get("occurrence")
+    return next((o["prototype"] for o in doc["model"]["occurrences"] if o["id"] == want), None)
+
+
+def scope(record, scopes, root):
+    """The component a record belongs to: its id carries the member file of a linked design."""
+    m = re.match(r"f3d:([^@:#]+\.f3d)@", record)
+    return next((s for s in scopes if m[1] in s), None) if m else root
+
+
+def report(designs):
+    lines = []
+    for d in designs:
+        good = sum(s[1] == "ok" for s in d.steps)
+        lines.append(f"{d.name}: {good} of {len(d.steps)} timeline steps came across" + ("" if good == len(d.steps) else ", see below"))
+        for name, state, notes in d.steps:
+            if state != "ok" or notes:
+                lines.append(f"  {'MISSING ' if state == 'missing' else ''}{name}: {'; '.join(notes)}")
+        lines += [f"  Note: {n}" for n in dict.fromkeys(d.notes)]
+        for part, here, there, same in d.result:
+            lines.append(f"  {part}: {'same as Fusion' if same else 'DIFFERENT from Fusion'} ({here:.1f} mm³, Fusion {there:.1f})")
+    return "\n".join(lines)

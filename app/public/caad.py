@@ -681,6 +681,16 @@ def axis(sketch, line):
     return Axis(a, b - a)
 
 
+def plane_through(sketch, line):
+    """The plane through a line of a constrained sketch, square to the sketch: what `split()` cuts along to divide a
+    part where the line is drawn, `split(bisect_by=plane_through(sk1, line1), keep=Keep.TOP)`. Its normal (the TOP
+    side) is on the right of the line, seen from the sketch's front, going from its start to its end."""
+    from build123d import Plane
+    a = axis(sketch, line)
+    return Plane(a.position, x_dir=a.direction, z_dir=a.direction.cross(sketch.output_placements[0].to_plane().z_dir
+                 if hasattr(sketch.output_placements[0], "to_plane") else Plane(sketch.output_placements[0]).z_dir))
+
+
 def flip(plane, x=False, y=False):
     """The plane with its X and/or Y direction reversed, at the same origin: `flip(Plane.XY.offset(10), x=True)`.
     A plane is right-handed (its normal is X × Y), so reversing one of them also turns the plane to face the other

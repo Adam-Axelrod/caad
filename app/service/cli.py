@@ -4,6 +4,7 @@
   caad check DESIGN                          build it: timeline, errors, size, volume, whether it is a valid solid
   caad render DESIGN [-o FILE] [--view V]    a picture: six views in one, or one of iso, front, top, ...
   caad export DESIGN [--format stl|step|3mf] [--part NAME]   into the project's exports/
+  caad import FILE.f3z [--project P] [--name N] [--force]   a Fusion design with its timeline, and what didn't come across
   caad tool NAME ['{"json": "arguments"}']   ask the open page: get_selection, get_notes, render, highlight, ...
   caad guide [SECTION]                       how to write designs (build123d and CAAD's conventions)
   caad url                                   the links that open CAAD in a browser (they hold the access token)
@@ -182,6 +183,31 @@ def export(a):
     return 0
 
 
+def fusion(a):
+    """A Fusion file as designs of a project (docs/13)."""
+    if not os.path.isfile(a.file) or not a.file.lower().endswith((".f3d", ".f3z")):
+        fail(f"{a.file} is no Fusion file (.f3d or .f3z)")
+    folder = os.path.join(ROOT, a.project) if a.project else next((os.path.dirname(p) for p in walk() if os.path.basename(p) == "pyproject.toml" and project_of(p)), None)
+    if not folder or project_of(os.path.join(folder, "x")) != folder:
+        fail(f"There is no project {a.project or ''} in {ROOT}")
+    sys.path.insert(0, HERE)
+    import fusion_import as importer
+    from kernel_native import load
+    doc, step = importer.decode(a.file)
+    files, designs = importer.convert(load(), doc, step, a.name or os.path.splitext(os.path.basename(a.file))[0])
+    paths = {os.path.join(folder, "designs", f"{n}.py"): src for n, src in files.items()}
+    there = [os.path.relpath(p, ROOT) for p in paths if os.path.exists(p)]
+    if there and not a.force:
+        fail(f"{', '.join(there)} already exist{'s' if len(there) == 1 else ''}: give another --name, or --force to replace")
+    os.makedirs(os.path.join(folder, "designs"), exist_ok=True)
+    for p, src in paths.items():
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(src)
+    print(importer.report(designs))
+    print("Written: " + ", ".join(os.path.relpath(p, ROOT) for p in paths))
+    return 0 if all(s[1] != "missing" for d in designs for s in d.steps) and all(x[3] for d in designs for x in d.result) else 1
+
+
 def list_designs(a):
     print(f"Workspace {ROOT}")
     for p in walk():
@@ -267,6 +293,7 @@ def main():
     command("render", render, design, (["-o", "--out"], {}), (["--width"], {"type": int}), (["--height"], {"type": int}),
             (["--view"], {"default": "sheet", "choices": ["sheet", "iso", "back-iso", "below", "front", "back", "right", "left", "top", "bottom"]}))
     command("export", export, design, (["--format"], {"default": "stl", "choices": ["stl", "step", "3mf"]}), (["--part"], {}))
+    command("import", fusion, (["file"], {}), (["--project"], {}), (["--name"], {}), (["--force"], {"action": "store_true"}))
     command("tool", tool, (["name"], {}), (["arguments"], {"nargs": "?", "default": "{}"}))
     command("guide", guide, (["section"], {"nargs": "?"}))
     command("url", url)

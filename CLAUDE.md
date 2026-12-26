@@ -28,6 +28,7 @@ npm run test:all                  # complete set, ~1.5 min: + every UI suite in 
 npm run test:kernel               # kernel tests only, no browser
 npm run test:bridge               # bridge protocol test
 service/setup.sh                  # (re)install the PC service on this computer; its test: tests/full/service.test.mjs
+service/cadmpeg.sh                # get cadmpeg, which `caad import FILE.f3z` reads Fusion files with (docs/13); its test: tests/fusion.test.mjs
 ```
 
 **Tests**: `node:test`, files in parallel (details in `app/README.md`). Kernel tests are in `app/tests/kernel/*.mjs`, sharing one kernel booted in Node as the page boots it (`tests/kernel/env.mjs`): test kernel changes there first, they take seconds. UI suites (`tests/ui-smoke.test.mjs`, `tests/full/*.test.mjs`) each start their own Vite server, browser and page (`openApp()` in `tests/ui/env.mjs`); `SHOTS=dir` saves screenshots. The agent and bridge tests are skipped without the bridge binary (`npm run build:bridge` or `CAAD_MCP=path`). `.github/workflows/test.yml` runs the complete set on pull requests and releases.

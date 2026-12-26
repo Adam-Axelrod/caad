@@ -2,6 +2,7 @@
 import { createInterface } from "node:readline";
 import { loadSolver } from "../src/gcs-solve.ts";
 
+console.log = () => {}; // PlaneGCS prints about redundant constraints, and stdout is only for replies
 const solver = await loadSolver();
 for await (const line of createInterface({ input: process.stdin })) {
   let reply;
