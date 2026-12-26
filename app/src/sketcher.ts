@@ -4,6 +4,8 @@
 import * as THREE from "three";
 import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
+import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
+import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
 import gcsWasm from "@salusoft89/planegcs/dist/planegcs_dist/planegcs.wasm?url";
 import { loadSolver } from "./gcs-solve";
 import type { Kernel, SketchAction, SketchConstraint, SketchEntity, SketchModel, SketchStatement } from "./kernel";
@@ -40,7 +42,7 @@ const HINTS: Record<Tool, string> = {
 const colors = () => ({
   free: token("--sk-free"), constrained: token("--sk"), construction: token("--cons"), selected: token("--accent"), hover: token("--accent"), halo: token("--sel-hi"), hoverHalo: token("--hov-hi"),
   conflict: token("--err"), preview: token("--pre-lo"), grid: token("--grid"), axis: token("--faint"), reference: token("--muted"),
-  dimension: token("--dim"), xAxis: token("--axis-x"), yAxis: token("--axis-y"),
+  dimension: token("--dim"), measure: token("--measure"), xAxis: token("--axis-x"), yAxis: token("--axis-y"),
 });
 let COLOR = colors();
 /** `editing` while a new dimension's value is being typed (not yet a constraint). */
@@ -182,7 +184,7 @@ export class Sketcher implements PointerTool {
     const count = (o?: THREE.Object3D) => (o as THREE.Mesh | undefined)?.geometry.getAttribute("position").count ?? 0;
     const clouds = this.group.children.filter((o): o is THREE.Points => o instanceof THREE.Points && o.name !== "halo");
     const ringed = (p: THREE.Points) => !!(p.material as THREE.PointsMaterial).map;
-    const arrows = this.dimGroup.children.filter((o) => o instanceof THREE.Mesh).reduce((n, m) => n + count(m) / 3, 0);
+    const arrows = this.dimGroup.children.filter((o) => o instanceof THREE.Mesh && !(o instanceof LineSegments2)).reduce((n, m) => n + count(m) / 3, 0);
     const lines = this.group.children.filter((o): o is Line2 => o instanceof Line2);
     return {
       dots: count(clouds.find((p) => !ringed(p))), rings: count(clouds.find(ringed)), arrows,
@@ -1019,7 +1021,7 @@ export class Sketcher implements PointerTool {
     const preview = this.measurePreview();
     const shape = preview && this.dimShape(preview.shape as SketchConstraint, px);
     if (preview && shape && this.editing === PENDING) { // the new dimension's value, where its label goes, to type
-      for (const o of dimObjects(shape, COLOR.preview, px)) this.dimGroup.add(o);
+      for (const o of dimObjects(shape, COLOR.measure, px, this.viewer)) this.dimGroup.add(o);
       if (!this.typed && this.input.value !== num(preview.value)) {
         const all = document.activeElement === this.input && this.input.selectionStart === 0 && this.input.selectionEnd === this.input.value.length;
         this.input.value = num(preview.value); // follows what is measured (horizontal or vertical as the mouse moves) until typed
@@ -1028,7 +1030,7 @@ export class Sketcher implements PointerTool {
       this.input.style.transform = placeDim(shape);
       if (!this.input.isConnected) this.labels.append(this.input);
     } else if (preview && shape) {
-      for (const o of dimObjects(shape, COLOR.preview, px)) this.dimGroup.add(o);
+      for (const o of dimObjects(shape, COLOR.measure, px, this.viewer)) this.dimGroup.add(o);
       const el = document.createElement("div");
       el.className = "dim preview";
       el.textContent = num(preview.value);
@@ -1310,15 +1312,19 @@ function dimLine(out: DimShape, p: XY, q: XY, px: number) {
   }
 }
 
-function dimObjects(s: DimShape, color: number, px: number): THREE.Object3D[] {
+/** `bold` (the view): the dimension being placed, with wide lines and larger arrows, so it stands out as it snaps
+ * between the shortest, horizontal and vertical distance. */
+function dimObjects(s: DimShape, color: number, px: number, bold?: Viewer): THREE.Object3D[] {
   const v = (p: XY) => [p[0], p[1], 0];
   const out: THREE.Object3D[] = [];
-  if (s.segs.length) {
+  if (s.segs.length && bold) {
+    out.push(new LineSegments2(new LineSegmentsGeometry().setPositions(s.segs.flatMap(v)), bold.lineMaterial({ color, linewidth: 2, depthTest: false, transparent: true })));
+  } else if (s.segs.length) {
     out.push(new THREE.LineSegments(new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(s.segs.flatMap(v), 3)),
       new THREE.LineBasicMaterial({ color, depthTest: false })));
   }
   if (s.arrows.length) {
-    const [L, W] = [ARROW_PX * px, ARROW_PX * px * 0.3];
+    const L = ARROW_PX * px * (bold ? 1.5 : 1), W = L * (bold ? 0.38 : 0.3);
     const tris = s.arrows.flatMap(([t, d]) => {
       const b = along(t, d, -L);
       return [...v(t), ...v([b[0] - d[1] * W, b[1] + d[0] * W]), ...v([b[0] + d[1] * W, b[1] - d[0] * W])];
@@ -1326,7 +1332,7 @@ function dimObjects(s: DimShape, color: number, px: number): THREE.Object3D[] {
     out.push(new THREE.Mesh(new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(tris, 3)),
       new THREE.MeshBasicMaterial({ color, depthTest: false, side: THREE.DoubleSide })));
   }
-  for (const o of out) o.renderOrder = 2;
+  for (const o of out) o.renderOrder = bold ? 6 : 2;
   return out;
 }
 

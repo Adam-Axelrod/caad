@@ -35,7 +35,7 @@ async function download(url: string): Promise<Response> {
 type RunRequest =
   | { id: number; type: "run"; src: string; filename: string; upto: number | null; editing: number | null }
   | { id: number; type: "call"; fn: "select" | "resolve" | "snippet" | "api_help" | "highlight_indices" | "sketch_plane"
-    | "read_feature" | "patch_feature" | "feature_values" | "insert_feature" | "delete_feature" | "sketch_open" | "sketch_action" | "sketch_convert" | "sketch_regions" | "set_project" | "export_part" | "patch_param"
+    | "read_feature" | "patch_feature" | "feature_values" | "feature_grips" | "insert_feature" | "delete_feature" | "sketch_open" | "sketch_action" | "sketch_convert" | "sketch_regions" | "set_project" | "export_part" | "patch_param"
     | "render_part" | "render_snippet" | "rename_part" | "import_choices" | "step_bodies" | "insert_import" | "rename_imports"
     | "insert_mate" | "mate_reverse" | "replace_fastened" | "drag_mate" | "set_color" | "place_onto" | "onto_expr" | "drop_unused_places" | "place_part"; args: unknown[] };
 

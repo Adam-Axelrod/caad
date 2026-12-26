@@ -65,7 +65,7 @@ step("right-click a flat face: the menu offers what fits it; Sketch on face star
   await page.waitForFunction(() => !window.caad.sketcher.active && window.caad.commands.currentMode() === "part", { timeout: 30_000 });
 });
 
-step("the context menu opens when the right button comes up, never after a right drag (a pan)", async () => {
+step("the context menu opens when the right button comes up, never after a right drag (it turns the view)", async () => {
   const [x, y] = await canvasAt(0.04, 0.5);
   await page.mouse.move(x, y);
   await page.mouse.down({ button: "right" });
@@ -100,7 +100,7 @@ step("right-click the empty view: standard views; the view cube turns with the c
   check(d[2] < 0.99 && d[2] > 0.3, "a click on the cube's front edge turns the view towards it", d);
 });
 
-step("a left drag tumbles the view (Onshape-like): about the point under the pointer, and over the top", async () => {
+step("a drag turns the view about the point under the pointer, Z staying up: it stops looking straight down", async () => {
   await clickMenuNowAfterRightClick("Isometric");
   await still();
   // A point of the part under the pointer: the drag turns about it, so it stays under the pointer.
@@ -115,7 +115,7 @@ step("a left drag tumbles the view (Onshape-like): about the point under the poi
   check(Math.hypot(sx - x, sy - y) < 2, "the point the drag started on stays under the pointer: the pivot", { start: [x, y], now: [sx, sy] });
   const up = await page.evaluate(() => window.caad.viewer.camera.up.toArray());
   await page.mouse.up();
-  check(up[2] < 0, "a long drag down rolls the view over the top (no fixed up, unlike a turntable)", up);
+  check(up[2] >= 0 && (await camDir())[2] === 1, "a long drag down stops at the top, never over it", { up, dir: await camDir() });
   check(await page.evaluate(() => window.caad.state.selection.length === 0), "a drag selects nothing");
 });
 

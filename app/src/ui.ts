@@ -15,8 +15,8 @@ export function mountMessages(el: HTMLElement) { messagesEl = el; }
  * A short message at the bottom of the view, with at most one action (Undo). It fades after a few seconds, but stays
  * while the pointer is on it. A newer message replaces it.
  */
-export function message(text: string, opts: { action?: string; run?: () => void; error?: boolean; ms?: number } = {}) {
-  if (!messagesEl) return;
+export function message(text: string, opts: { action?: string; run?: () => void; error?: boolean; ms?: number } = {}): () => void {
+  if (!messagesEl) return () => {};
   const el = document.createElement("div");
   el.className = `message${opts.error ? " error" : ""}`;
   el.setAttribute("role", "status");
@@ -32,6 +32,7 @@ export function message(text: string, opts: { action?: string; run?: () => void;
   el.onmouseenter = () => clearTimeout(timer);
   el.onmouseleave = arm;
   arm();
+  return () => el.remove();
 }
 
 /** The current message's text (tests). */

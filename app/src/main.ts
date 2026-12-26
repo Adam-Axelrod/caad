@@ -5,14 +5,15 @@ import { command, currentMode, mountToolbar, refresh as refreshCommands, registe
 import { Editor } from "./editor";
 import { FeatureDialog } from "./feature-dialog";
 import { FilesPanel, PY_NAME } from "./files";
-import { SlideHandle, TurnHandle, type Handle } from "./handles";
+import { FeatureHandle, SlideHandle, TurnHandle, type Handle } from "./handles";
 import { History } from "./history";
 import { icon } from "./icons";
 import { PALETTE, partToken } from "./colors";
-import { Kernel, type Assembly, type BuildResult, type ExportResult, type Feature, type ImportChoices, type ImportSource, type Kind, type Mate, type SelectInfo } from "./kernel";
+import { Kernel, type Assembly, type BuildResult, type ExportResult, type Feature, type FeatureGrip, type ImportChoices, type ImportSource, type Kind, type Mate, type SelectInfo } from "./kernel";
 import { Conflict, SERVICE, ServiceWorkspace } from "./service";
 import { canOpenFolders, canReopen, examples, forgetFolder, indexWorkspace, openFolder, projectFile, projectOf, recentFolders, rememberFolder, reopen,
   solidParts, STEP, type Recent, type ScannedFile, type Workspace, type WorkspaceIndex } from "./project";
+import { originPlanes, PlanePicker } from "./plane-picker";
 import { RegionPicker } from "./regions";
 import { renderSelection } from "./selection";
 import { newPartSource, num } from "./sketch-code";
@@ -180,6 +181,7 @@ function showTimeline() {
   const agent = new Set(marked ? feats.filter((f) => marked.has(featureText(editor.text, f))).map((f) => f.index) : []);
   editor.markAgent(feats.filter((f) => agent.has(f.index)).map((f) => [f.line, f.end]));
   renderTimeline($("timeline"), r, {
+    canRoll: () => !featureDialog.open && !sketcher.active,
     rollback: (upto) => { if (!featureDialog.open && !sketcher.active) { state.upto = upto; rebuild(); } },
     hover: (f) => { // the code and the view: the faces it made, or a mate's two parts
       editor.markFeature(f ? [f.line, f.end] : null, !!f);
@@ -533,6 +535,7 @@ async function openPart(path: string, rollback: number | null = null): Promise<B
   if (sketcher.active) sketcher.cancel();
   if (featureDialog.open) featureDialog.cancel();
   if (notes.toolActive) notes.stopTool();
+  stopPlanePicker();
   flushTyping();
   state.path = path;
   state.upto = rollback;
@@ -727,8 +730,15 @@ const featureDialog = new FeatureDialog($("feature-panel"), {
     regionPicker = r ? new RegionPicker(viewer, r.regions, toggle, viewer.placement(state.result?.timeline?.features.find((f) => f.kind === "sketch" && f.name === r.name)?.on)) : null;
     if (regionPicker) viewer.tool = regionPicker;
   },
+  grips(list, index) {
+    if (!list) turned = false;
+    grips = list?.length ? { list, index } : null;
+    updateHandle();
+  },
 });
 let regionPicker: RegionPicker | null = null;
+let grips: { list: FeatureGrip[]; index: number } | null = null; // the open dialog's sizes to drag, and its feature
+let turned = false; // the view was turned for them: once per dialog
 let editLabel = "Edit";
 
 function endEditing() {
@@ -770,6 +780,7 @@ async function editFeature(f: Feature) {
 
 /** Roll back to just before feature `index` of `src` and open its dialog (`src` unsaved: a new feature). */
 async function openDialog(src: string, index: number, preset?: Record<string, string>) {
+  stopPlanePicker();
   state.upto = index - 1;
   state.active = index;
   state.editing = src === editor.text ? index : null;
@@ -1128,7 +1139,9 @@ const focusedNamed = () => { const i = focusedRow(); const f = i === null ? unde
 function timelineMenu(f: Feature, at: { x: number; y: number }) {
   const last = (state.result?.timeline?.features.length ?? 0) - 1;
   menu(at, [{ header: f.name ? `${f.name} · ${f.kind}` : f.label, items: [
-    f.tier === "code" ? { label: "Show code", icon: "code", run: () => editFeature(f) } : { label: "Edit", icon: "rename", key: "enter", run: () => editFeature(f) },
+    // a feature that is plain code has only Show code, below
+    ...(f.kind === "sketch" ? [{ label: "Edit sketch", icon: "sketch" as const, key: "enter", run: () => editFeature(f) }]
+      : f.tier !== "code" ? [{ label: "Edit", icon: "rename" as const, key: "enter", run: () => editFeature(f) }] : []),
     { label: "Roll back to here", icon: "history", run: () => { state.upto = f.index === last ? null : f.index; rebuild(); } },
     { label: "Show code", icon: "code", run: () => { showCode(true); editor.markFeature([f.line, f.end], true); } },
     { label: "Rename", icon: "rename", key: "f2", disabled: !f.name, run: () => renameFeature(f) },
@@ -1290,24 +1303,58 @@ function sketchStatus() {
   el.innerHTML = `<b>${esc(s.name)}</b><span>on ${esc(s.where)}</span><span class="dof${s.tone === "ok" ? " ok" : s.tone === "bad" ? " bad" : ""}">${esc(s.state)}</span>`;
 }
 
-/** Sketch: on the selected flat face, else choose a plane (the standard ones, then the part's plane features). */
-function sketchCommand(anchor?: HTMLElement) {
+/** Sketch: on the selected flat face, else click one, a plane of the origin or one of the part's planes in the view. */
+function sketchCommand() {
+  if (planePicker) { stopPlanePicker(); return; }
   if (sketcher.active) return;
   const r = state.result;
   if (!state.path || !r?.timeline?.part) { say("Open a part first, or create one with New."); return; }
   const face = selectedFlatFace();
   if (face) { startSketch(face, "the selected face"); return; }
-  const planes = (r.timeline.features ?? []).filter((f) => f.kind === "plane" && f.name && f.status === "ok");
-  const sections: MenuSection[] = [
-    { header: "Sketch on", items: [
-      { label: "Top (XY)", icon: "plane", run: () => startSketch("Plane.XY", "Top (XY)") },
-      { label: "Front (XZ)", icon: "plane", run: () => startSketch("Plane.XZ", "Front (XZ)") },
-      { label: "Right (YZ)", icon: "plane", run: () => startSketch("Plane.YZ", "Right (YZ)") },
-    ] },
-  ];
-  if (planes.length) sections.push({ header: "Planes of the part", items: planes.map((f) => ({ label: f.name!, meta: f.label.replace(/^\w+\s*=\s*/, ""), icon: "plane" as const, run: () => startSketch(f.name!, f.name!) })) });
-  sections.push({ items: [{ label: "Or select a flat face first, then S", disabled: true, run: () => {} }] });
-  menu(anchor ?? { x: innerWidth / 2 - 110, y: 70 }, sections, { className: "plane-menu" });
+  clearSelection();
+  const bb = r.summary?.bbox;
+  // From the origin to past the part, so that they can be clicked beside it.
+  const box = new THREE.Box3(new THREE.Vector3(), new THREE.Vector3());
+  if (bb) {
+    box.expandByPoint(new THREE.Vector3(bb[0], bb[1], bb[2])).expandByPoint(new THREE.Vector3(bb[3], bb[4], bb[5]));
+  }
+  const reach = box.min.distanceTo(box.max);
+  const size = reach ? box.max.clone().addScalar(0.3 * reach) : new THREE.Vector3(40, 40, 40);
+  box.expandByPoint(size);
+  const planes = originPlanes(size);
+  for (const p of r.planes ?? []) {
+    const m = viewer.placement(p.on), c = p.corners;
+    planes.push({ expr: p.name, label: p.name, corners: [0, 3, 6, 9].map((i) => { const v = new THREE.Vector3(c[i], c[i + 1], c[i + 2]); return m ? v.applyMatrix4(m) : v; }) });
+  }
+  // Seen along an axis the planes are lines: turn to where all three show. An empty part has nothing to keep in view.
+  const from = viewer.from;
+  const all = [...box.min.toArray(), ...box.max.toArray()];
+  const { clientWidth: w, clientHeight: h } = viewer.canvas;
+  if (!bb) viewer.viewCorner(undefined, all);
+  else if (Math.min(...from.toArray().map(Math.abs)) < 0.12) viewer.viewCorner(from, all);
+  else if (planes.some((p) => p.corners.some((c) => { const s = viewer.toScreen(c); return s.x < 0 || s.y < 0 || s.x > w || s.y > h; }))) viewer.fit(all, { keep: true, animate: true });
+  planePicker = new PlanePicker(viewer, planes, size, async (choice) => {
+    if ("expr" in choice) { stopPlanePicker(); await startSketch(choice.expr, choice.label); return; }
+    let expr;
+    try { expr = (await kernel.select("face", [choice.index])).selectors[0]?.expr; }
+    catch (e) { say((e as Error).message, true); return; }
+    stopPlanePicker();
+    if (expr) await startSketch(expr, "the selected face");
+    else say("That face has no selector to refer to it by.", true);
+  });
+  viewer.tool = planePicker;
+  refreshCommands();
+  hint = message("Click a plane or a flat face to sketch on. Esc cancels.", { ms: 60_000 });
+}
+let hint = () => {};
+let planePicker: PlanePicker | null = null;
+function stopPlanePicker() {
+  if (!planePicker) return;
+  planePicker.dispose();
+  hint();
+  if (viewer.tool === planePicker) viewer.tool = null;
+  planePicker = null;
+  refreshCommands();
 }
 
 /** A new sketch: an empty constrained sketch at the rollback bar, opened in the editor; saved only on Finish. */
@@ -1328,6 +1375,7 @@ let sketchReturn: { ok: number | null; cancel: number | null } = { ok: null, can
 
 /** Roll back to just before sketch `index` of `src` (unsaved for a new sketch) and edit it. */
 async function openSketch(src: string, index: number, label: string, ret: typeof sketchReturn, historyLabel: string) {
+  stopPlanePicker();
   sketchReturn = ret;
   sketchLabel = historyLabel;
   state.upto = index - 1;
@@ -1433,9 +1481,10 @@ let handle: Handle | null = null;
  * while sketching, in other dialogs or rolled back.
  */
 function updateHandle() {
-  if (dragging) return;
+  if (dragging || handle?.held) return;
   handle?.dispose();
   handle = null;
+  if (grips && featureDialog.open) { handle = featureHandle(grips); return; }
   const asm = state.result?.assembly;
   if (!asm || !state.path || sketcher.active) return;
   if (featureDialog.open) {
@@ -1481,6 +1530,37 @@ function updateHandle() {
       });
     write(src, () => label);
   });
+}
+
+/** The arrows for the open dialog's sizes: a drag fills in the field and the preview follows; the release leaves the
+ * value selected, to type an exact one over it. */
+function featureHandle({ list, index }: { list: FeatureGrip[]; index: number }): Handle {
+  const f = state.result?.timeline?.features[index];
+  const at = viewer.placement(f?.kind === "plane" ? f.on : f?.part);
+  const before = Object.fromEntries(list.map((g) => [g.field, featureDialog.expr(g.field)]));
+  const first = list[0];
+  const dir = "dir" in first ? new THREE.Vector3(...first.dir) : null;
+  if (dir && at) dir.transformDirection(at);
+  if (dir && !turned && Math.abs(dir.dot(viewer.from)) > 0.96) viewer.viewCorner(dir); // end-on: nothing to drag
+  turned = true;
+  let moved = -1;
+  const h = new FeatureHandle(viewer, {
+    values: list.map((g) => g.value), title: "Drag to set the size, or type it in the dialog",
+    drag: (v) => {
+      dragging = true;
+      moved = v.findIndex((x, i) => x !== list[i].value);
+      if (moved < 0) moved = 0;
+      v.forEach((x, i) => { if (x !== list[i].value) { list[i].value = x; featureDialog.drag({ [list[i].field]: num(x) }); } });
+    },
+    end: () => {
+      dragging = false;
+      const field = list[moved].field, was = before[field];
+      featureDialog.set({ [field]: num(list[moved].value) });
+      featureDialog.focus(field);
+      if (was != null && !/^-?[\d.]+$/.test(was)) featureDialog.note(`Replaced ${was} with a number; Cancel keeps it.`);
+    },
+  }, list, at);
+  return h;
 }
 
 /** Show `top` and the parts that move with it moved by `by` (world) from where the mates put them. */
@@ -1532,7 +1612,7 @@ onThemeChange(() => updateHandle()); // the handle's lines in the new colours
 
 const hasPart = () => !!state.path && !!state.result?.timeline?.part && !featureDialog.open && !sketcher.active;
 const PART: [AddKind | "sketch", string, string | undefined, string][] = [
-  ["sketch", "Sketch", "s", "Sketch on the selected flat face, or on a plane"],
+  ["sketch", "Sketch", "s", "Sketch on the selected flat face, or click a plane or face in the view"],
   ["extrude", "Extrude", "e", "Extrude or cut the selected regions of a sketch or faces of the part, else the latest sketch"],
   ["revolve", "Revolve", "r", "Revolve the selected regions of a sketch, else the latest sketch"],
   ["hole", "Hole", "h", "Holes at the points of the latest sketch with points, in the selected face's part"],
@@ -1543,7 +1623,8 @@ const PART: [AddKind | "sketch", string, string | undefined, string][] = [
 ];
 register(...PART.map(([kind, label, key, title]): Command => ({
   id: kind, label, key, title, mode: "part", toolbar: "main", icon: kind, enabled: hasPart,
-  run: (anchor) => (kind === "sketch" ? sketchCommand(anchor) : addFeature(kind)),
+  active: kind === "sketch" ? () => !!planePicker : undefined,
+  run: () => (kind === "sketch" ? sketchCommand() : addFeature(kind)),
 })));
 register({
   id: "mate", label: "Mate", icon: "mate", key: "m", mode: "part", toolbar: "main",
@@ -1585,7 +1666,7 @@ register(
   { id: "shortcuts", label: "Keyboard shortcuts", icon: "keyboard", key: "?", run: () => shortcutSheet() },
   { id: "code", label: "Show or hide the code", icon: "code", key: "ctrl+j", run: () => showCode(document.body.classList.contains("code-hidden")) },
   { id: "escape", label: "Back out: cancel the dialog, clear the selection", key: "escape", mode: "part",
-    run: () => { if (notes.toolActive) notes.stopTool(); else if (featureDialog.open) featureDialog.cancel(); else if (!$("project-panel").hidden) { $("project-panel").hidden = true; } else if (notes.listOpen) notes.closeList(); else clearSelection(); } },
+    run: () => { if (planePicker) stopPlanePicker(); else if (notes.toolActive) notes.stopTool(); else if (featureDialog.open) featureDialog.cancel(); else if (!$("project-panel").hidden) { $("project-panel").hidden = true; } else if (notes.listOpen) notes.closeList(); else clearSelection(); } },
   { id: "rename", label: "Rename the file, part or feature", key: "f2", mode: "part", enabled: () => !!files.focused() || !!focusedNamed() || !!focusedPart($("part-list")), run: () => {
     const p = focusedPart($("part-list"));
     if (p) { renamePart(p); return; }
@@ -1832,4 +1913,4 @@ startUp();
 
 // For tests and debugging in the console.
 Object.assign(window, { caad: { editor, viewer, kernel, state, rebuild, openPart, applyCode, agents, sketcher, notes, startSketch, editFeature, featureDialog,
-  version: VERSION, regionPicker: () => regionPicker, files, history, refresh: refreshBrowser, undo, redo, commands: { run, command, currentMode, tooltip }, lastMessage, setWorkspace, examples, setTab } });
+  version: VERSION, regionPicker: () => regionPicker, get handle() { return handle; }, files, history, refresh: refreshBrowser, undo, redo, commands: { run, command, currentMode, tooltip }, lastMessage, setWorkspace, examples, setTab } });

@@ -14,8 +14,8 @@
   /* a design's parts (colors.ts): orange, mediumseagreen, hotpink, gold, lightslategray, coral, yellowgreen, tan, indianred, silver; never a state colour */
   --part-1: #f5a04e; --part-2: #5fbf7a; --part-3: #f07aa8; --part-4: #f2cf4a; --part-5: #95a3b6; --part-6: #f4815f; --part-7: #a9cc52; --part-8: #d6ae7f; --part-9: #d9696b; --part-10: #c3c8cf;
   --sel-hi: #a9cbff; --sel-lo: #1d4ed8; --hov-hi: #dbe8ff; --hov-lo: #3b6fd8; --pre-hi: #a7f3e4; --pre-lo: #0f766e;
-  --sk: #1f2937; --sk-free: #2563eb; --dim: #374151; --cons: #7a8494; --grid: #e0e5eb;
-  --plane: #b45309; --axis-x: #d1363b; --axis-y: #2b8a5e;
+  --sk: #1f2937; --sk-free: #2563eb; --dim: #374151; --measure: #0b1220; --cons: #7a8494; --grid: #e0e5eb;
+  --plane: #b45309; --axis-x: #d1363b; --axis-y: #2b8a5e; --axis-z: #2563eb;
   --code-keyword: #be185d; --code-number: #0f766e; --code-string: #a14a0a;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 4px 16px rgba(16, 24, 40, .08);
   --fs-xs: .846rem; --fs-s: .923rem; --fs-m: 1rem; --fs-l: 1.077rem; --fs-xl: 1.692rem;
@@ -35,8 +35,8 @@
   --part-hi: #b6bdc7; --part-lo: #343b45; --edge: #0b0d10;
   --part-1: #e0893a; --part-2: #4ba566; --part-3: #d9658f; --part-4: #d8b636; --part-5: #7d8ca0; --part-6: #dd6c4b; --part-7: #91b33f; --part-8: #bb9366; --part-9: #c15658; --part-10: #9aa1ab;
   --sel-hi: #8fb8ff; --sel-lo: #1e40af; --hov-hi: #4a6fb3; --hov-lo: #1c335f; --pre-hi: #7ee7d2; --pre-lo: #115e59;
-  --sk: #e5e7eb; --sk-free: #6ea8ff; --dim: #cbd5e1; --cons: #64748b; --grid: #262b32;
-  --plane: #f59e0b; --axis-x: #e5484d; --axis-y: #30a46c;
+  --sk: #e5e7eb; --sk-free: #6ea8ff; --dim: #cbd5e1; --measure: #ffffff; --cons: #64748b; --grid: #262b32;
+  --plane: #f59e0b; --axis-x: #e5484d; --axis-y: #30a46c; --axis-z: #6ea8ff;
   --code-keyword: #f9a8d4; --code-number: #5eead4; --code-string: #fbbf24;
   --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 6px 20px rgba(0, 0, 0, .35);
 }
@@ -188,7 +188,9 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 .feature:hover .del { display: grid; }
 .feature .del .i { width: 14px; height: 14px; }
 .feature .del:hover { color: var(--err); background: var(--panel); }
-.rollback-bar { position: relative; height: 14px; margin: 0 14px; cursor: pointer; }
+.rollback-bar { position: relative; height: 14px; margin: 0 14px; cursor: ns-resize; touch-action: none; }
+.rollback-bar:hover::before, #timeline.rolling .rollback-bar::before { height: 5px; top: 5px; }
+#timeline.rolling { cursor: ns-resize; user-select: none; }
 .rollback-bar::before { content: ""; position: absolute; left: 6px; right: 0; top: 6px; height: 3px; border-radius: 2px; background: var(--accent); }
 .rollback-bar::after { content: ""; position: absolute; left: 0; top: 2px; width: 11px; height: 11px; border-radius: 50%; background: var(--accent); }
 .rollback-bar span { position: absolute; right: 0; top: -4px; padding: 0 4px; font-size: var(--fs-xs); color: var(--accent-text); background: var(--panel); display: none; }
@@ -242,6 +244,10 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 #view { grid-column: 2; position: relative; min-width: 0; min-height: 0; overflow: hidden; background: linear-gradient(180deg, var(--view-top), var(--view-bottom)); }
 #view > canvas { display: block; }
 /* The grips that move a part (handles.ts) */
+/* The names of the planes to sketch on (plane-picker.ts), over the view. */
+.plane-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.plane-labels button { position: absolute; left: 0; top: 0; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font: 600 var(--fs-s) system-ui, sans-serif; white-space: nowrap; cursor: pointer; pointer-events: auto; }
+.plane-labels button.on { border-color: var(--accent); color: var(--accent-text); }
 .handle { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .handle > * { position: absolute; left: 0; top: 0; }
 .handle .grip { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 2px solid var(--panel); border-radius: 50%; background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow); cursor: grab; pointer-events: auto; touch-action: none; }
@@ -414,7 +420,7 @@ body.editing-feature #timeline, body.editing-feature #part-list, body.editing-fe
 .sketch-labels .dim { position: absolute; left: 0; top: 0; padding: 1px 3px; font: 600 var(--fs-s)/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--dim); background: var(--panel); pointer-events: auto; cursor: pointer; white-space: nowrap; border-radius: 3px; }
 .sketch-labels .dim.selected { color: var(--accent-text); background: var(--accent-soft); text-shadow: none; }
 .sketch-labels .dim.conflict { color: var(--err); }
-.sketch-labels .dim.preview { color: var(--pre-lo); pointer-events: none; }
+.sketch-labels .dim.preview { color: var(--measure); font-weight: 700; pointer-events: none; }
 .sketch-labels .dim[data-prefix]::before { content: attr(data-prefix); }
 .sketch-labels .dim[data-suffix]::after { content: attr(data-suffix); }
 .sketch-labels .axis-label { position: absolute; left: 0; top: 0; font: 600 var(--fs-xs) system-ui, sans-serif; }

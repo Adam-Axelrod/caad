@@ -110,6 +110,16 @@ let COLORS = palette();
 const EDGE_PICK_PX = 6;
 const MARKED_EDGE_PX = 3; // selected/hovered/highlighted edges are drawn this wide (WebGL lines are always 1 px)
 
+/** Whether a wheel event comes from a trackpad: small steps, or sideways too, where a mouse's wheel sends whole notches
+ * (120 in the older wheelDelta, which for a trackpad is exactly three times the distance). A pinch counts as one. */
+function isTrackpad(ev: WheelEvent): boolean {
+  if (ev.deltaMode !== 0) return false;
+  if (ev.deltaX && ev.deltaY) return true;
+  const [delta, old] = ev.deltaY ? [ev.deltaY, (ev as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY] : [ev.deltaX, (ev as WheelEvent & { wheelDeltaX?: number }).wheelDeltaX];
+  if (!old) return Math.abs(delta) < 50;
+  return Math.abs(old + 3 * delta) < 1 || old % 120 !== 0;
+}
+
 export class Viewer {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -157,7 +167,7 @@ export class Viewer {
   private previewBase: Set<string> | null = null; // the faces before the edited feature, as keys (see faceKey)
   selection: Pick[] = [];
   onSelect: (selection: Pick[]) => void = () => {};
-  /** Right-click without dragging (a drag pans): what is under the pointer, for the context menu. */
+  /** Right-click without dragging (a drag turns the view): what is under the pointer, for the context menu. */
   onContext: (pick: Pick | null, ev: MouseEvent) => void = () => {};
   tool: PointerTool | null = null;
   onCameraChange: () => void = () => {};
@@ -174,8 +184,10 @@ export class Viewer {
     el.prepend(this.renderer.domElement);
     this.camera.up.set(0, 0, 1);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    // OrbitControls pans (right drag) and zooms (wheel); turning is our own (tumble, below), as in Onshape.
+    // OrbitControls only does touch screens (two fingers pan and zoom). Turning, panning and zooming with a mouse or a
+    // trackpad are our own (orbit, pan and zoomAt, below).
     this.controls.enableRotate = false;
+    this.controls.mouseButtons = { LEFT: null, MIDDLE: null, RIGHT: null };
     this.controls.addEventListener("change", () => { this.onCameraChange(); for (const f of this.viewListeners) f(); this.render(); });
     onThemeChange(() => this.retheme());
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8090a0, 1.6));
@@ -185,6 +197,7 @@ export class Viewer {
     this.scene.add(this.camera, this.overlays, this.noteLines);
     new ResizeObserver(() => this.resize()).observe(el);
     this.bindPointer();
+    this.bindWheel();
     this.resize();
   }
 
@@ -592,6 +605,20 @@ export class Viewer {
     this.moveCamera(this.controls.target.clone().lerp(c.divideScalar(area || 1), 1), n, up, this.camera.position.distanceTo(this.controls.target));
   }
 
+  /** Turn to the standard corner view, of the side `towards` points to, keeping up: a plane or an arrow seen end-on
+   * can't be clicked or dragged. */
+  viewCorner(towards = new THREE.Vector3(0, 0, 1), box = this.bbox) {
+    const dir = new THREE.Vector3(towards.x < -0.5 ? -1 : 1, towards.y > 0.5 ? 1.2 : -1.2, towards.z < -0.5 ? -0.9 : 0.9);
+    const target = this.controls.target.clone();
+    let dist = this.camera.position.distanceTo(target);
+    if (box) {
+      target.set((box[0] + box[3]) / 2, (box[1] + box[4]) / 2, (box[2] + box[5]) / 2);
+      const v = THREE.MathUtils.degToRad(this.camera.fov), h = 2 * Math.atan(Math.tan(v / 2) * this.camera.aspect);
+      dist = (Math.max(1, Math.hypot(box[3] - box[0], box[4] - box[1], box[5] - box[2]) / 2) / Math.sin(Math.min(v, h) / 2)) * 1.05;
+    }
+    this.moveCamera(target, dir, new THREE.Vector3(0, 0, 1), dist);
+  }
+
   /** The camera's direction and up, for the view cube. */
   get orientation(): { quaternion: THREE.Quaternion } { return { quaternion: this.camera.quaternion }; }
   onView(f: () => void): () => void { this.viewListeners.add(f); return () => { this.viewListeners.delete(f); }; }
@@ -987,6 +1014,7 @@ export class Viewer {
   }
 
   lookAtPlane(plane: SketchPlane, size: number) {
+    this.stopMove(); // a turn still going (choosing the plane) would carry on from here
     const o = new THREE.Vector3(...plane.origin);
     const dist = (size / 2 / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) * 1.4;
     this.camera.up.set(...(plane.y as [number, number, number]));
@@ -1158,47 +1186,138 @@ export class Viewer {
     return null;
   }
 
-  /** Where a left drag turns the view about: the part (or a sketch region) under the pointer, else the view's centre. */
-  private pivotAt(ev: { clientX: number; clientY: number }): THREE.Vector3 {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.raycaster.setFromCamera(new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1), this.camera);
+  /** What the view turns about, or zooms at: the part (or a sketch region) under the pointer, else null. */
+  private under(ev: { clientX: number; clientY: number }): THREE.Vector3 | null {
+    this.aim(ev);
     const hit = this.raycaster.intersectObjects([...(this.faces ? [this.faces] : []), ...this.regionFills], false)[0];
-    return hit ? hit.point.clone() : this.controls.target.clone();
+    return hit ? hit.point.clone() : null;
+  }
+
+  /** Point the raycaster through a place on the page. */
+  private aim(ev: { clientX: number; clientY: number }) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.camera.updateMatrixWorld();
+    this.raycaster.setFromCamera(new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1), this.camera);
+  }
+
+  /** The camera's own axes: to its right, up the screen, and back from what it looks at. */
+  private axes() {
+    const back = this.camera.position.clone().sub(this.controls.target).normalize();
+    const right = this.camera.up.clone().cross(back).normalize();
+    return { back, right, up: back.clone().cross(right).normalize() };
   }
 
   /**
-   * Tumble (Onshape-like): turn the camera about `pivot`, freely (no fixed up, so it rolls over the top), by a
-   * pointer move of (dx, dy) pixels: sideways about the screen's vertical axis, up and down about its horizontal one.
+   * Turn the camera about `pivot` by a pointer move of (dx, dy) pixels, as a turntable: sideways about the vertical
+   * (Z), up and down about the screen's horizontal, stopping when it looks straight down or up. Z stays up on the
+   * screen; a view that starts rolled (a sketch's own axes) comes upright over the first pixels of the drag.
    */
-  tumble(pivot: THREE.Vector3, dx: number, dy: number) {
-    const h = this.renderer.domElement.clientHeight || 1;
-    const k = (2 * Math.PI) / h; // a drag across the view's height turns a full circle, like OrbitControls did
-    const up = this.camera.up.clone().normalize();
-    const back = this.camera.position.clone().sub(this.controls.target).normalize(); // from the target to the camera
-    const right = up.clone().cross(back).normalize();
-    const screenUp = back.clone().cross(right).normalize();
-    const q = new THREE.Quaternion().setFromAxisAngle(screenUp, -dx * k).multiply(new THREE.Quaternion().setFromAxisAngle(right, -dy * k));
+  orbit(pivot: THREE.Vector3, dx: number, dy: number) {
+    const k = (2 * Math.PI) / (this.renderer.domElement.clientHeight || 1); // the view's height is a full circle
+    const { back, right, up } = this.axes();
+    const now = Math.asin(THREE.MathUtils.clamp(back.z, -1, 1)), max = THREE.MathUtils.degToRad(89.9);
+    const pitch = THREE.MathUtils.clamp(now + dy * k, -max, max) - now;
+    const about = (axis: THREE.Vector3, angle: number) => new THREE.Quaternion().setFromAxisAngle(axis, angle);
+    const q = about(new THREE.Vector3(0, 0, 1), -dx * k).multiply(about(right, -pitch));
+    const level = new THREE.Vector3(0, 0, 1).cross(back);
+    if (level.lengthSq() > 1e-4) { // not looking straight down or up, where any way round is upright
+      level.normalize();
+      const roll = Math.atan2(right.clone().cross(level).dot(back), right.dot(level));
+      if (Math.abs(roll) > 1e-6) q.multiply(about(back, Math.abs(roll) < 0.01 ? roll : roll * Math.min(1, Math.hypot(dx, dy) / 40)));
+    }
     for (const p of [this.camera.position, this.controls.target]) p.sub(pivot).applyQuaternion(q).add(pivot);
-    this.camera.up.copy(screenUp.applyQuaternion(q));
+    this.camera.up.copy(up.applyQuaternion(q));
     this.camera.lookAt(this.controls.target);
     this.controls.update(); // tells the view cube, the sketch editor and the renderer ("change")
   }
 
+  /** Move the view with the pointer: what is shown goes (dx, dy) pixels, exactly so at the depth of `at`. */
+  pan(dx: number, dy: number, at = this.controls.target) {
+    const { right, up, back } = this.axes();
+    const depth = this.camera.position.clone().sub(at).dot(back);
+    const pixel = (2 * depth * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) / (this.renderer.domElement.clientHeight || 1);
+    const by = right.multiplyScalar(-dx).addScaledVector(up, dy).multiplyScalar(pixel);
+    this.camera.position.add(by);
+    this.controls.target.add(by);
+    this.controls.update();
+  }
+
+  /** Zoom by `factor` (under 1: closer), what is under the pointer staying where it is on the screen. */
+  zoomAt(ev: { clientX: number; clientY: number }, factor: number) {
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    const f = THREE.MathUtils.clamp(dist * factor, 0.05, 1e6) / dist;
+    let at = this.under(ev);
+    if (!at) { // nothing there: the point as far away as the view's centre
+      const facing = new THREE.Plane().setFromNormalAndCoplanarPoint(this.axes().back, this.controls.target);
+      at = this.raycaster.ray.intersectPlane(facing, new THREE.Vector3()) ?? this.controls.target.clone();
+    }
+    for (const p of [this.camera.position, this.controls.target]) p.sub(at).multiplyScalar(f).add(at);
+    this.camera.near = (dist * f) / 100; // as moveCamera sets them
+    this.camera.far = dist * f * 100;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  /** Stop an animated camera move where it is: the user takes over. */
+  private stopMove() {
+    if (!this.moving) return;
+    cancelAnimationFrame(this.anim);
+    clearTimeout(this.animEnd);
+    this.moving = false;
+  }
+
+  /**
+   * Scrolling over the view: two fingers on a trackpad pan, a pinch (which browsers send as a wheel with Ctrl) zooms,
+   * and a mouse's wheel zooms. Also over what lies on the view (grips, a sketch's dimensions).
+   */
+  private bindWheel() {
+    let last = 0, trackpad = false, held: THREE.Vector3 | null = null; // what the fingers started on
+    const ours = (ev: Event) => ev.target === this.canvas || !!(ev.target as Element).closest?.(".handle, .sketch-labels, .plane-labels, .note-pin");
+    this.el.addEventListener("wheel", (ev) => {
+      if (!ours(ev)) return;
+      ev.preventDefault(); // never the browser's own zoom, or back and forward
+      ev.stopPropagation();
+      if (!this.controls.enabled) return; // a tool is dragging
+      this.stopMove();
+      if (ev.timeStamp - last > 250) { trackpad = isTrackpad(ev); held = this.under(ev); } // one gesture is one device
+      last = ev.timeStamp;
+      const px = ev.deltaMode === 0 ? 1 : ev.deltaMode === 1 ? 33 : 400;
+      if (ev.ctrlKey && isTrackpad(ev)) this.zoomAt(ev, Math.exp(ev.deltaY * 0.01));
+      else if (trackpad && !ev.ctrlKey) this.pan(-ev.deltaX, -ev.deltaY, held ?? undefined);
+      else if (ev.deltaY) this.zoomAt(ev, Math.exp(THREE.MathUtils.clamp(ev.deltaY * px, -300, 300) * 0.0012));
+      else this.pan(-ev.deltaX * px, 0);
+    }, { capture: true, passive: false });
+    // Safari sends a pinch as its own gesture events.
+    let scale = 1;
+    const gesture = (type: string, f: (ev: MouseEvent & { scale: number }) => void) => this.el.addEventListener(type, (ev) => {
+      if (!ours(ev)) return;
+      ev.preventDefault();
+      f(ev as MouseEvent & { scale: number });
+    }, { passive: false });
+    gesture("gesturestart", () => { this.stopMove(); scale = 1; });
+    gesture("gesturechange", (ev) => { if (ev.scale > 0) this.zoomAt(ev, scale / ev.scale); scale = ev.scale; });
+  }
+
   private bindPointer() {
     const canvas = this.renderer.domElement;
-    let turning: { pivot: THREE.Vector3 | null; x: number; y: number; x0: number; y0: number } | null = null; // a left drag: tumbling
+    // A drag that moves the view: the left or right button turns it (a two-finger click and drag on a trackpad is the
+    // right button), the middle one pans.
+    let view: { button: number; pivot: THREE.Vector3 | null; moved: boolean; x: number; y: number } | null = null;
     let down: { x: number; y: number } | null = null;
     let taken = false; // the tool took this drag
     canvas.addEventListener("pointermove", (ev) => {
       if (taken) { this.tool?.drag?.(ev); return; }
-      if (turning && ev.buttons & 1) { // past a few pixels a left press is a drag: tumble about what was under it
-        if (!turning.pivot) {
-          if (Math.hypot(ev.clientX - turning.x, ev.clientY - turning.y) <= 4) return;
-          turning.pivot = this.pivotAt({ clientX: turning.x0, clientY: turning.y0 }); // under the press
+      if (view && ev.buttons) {
+        if (!view.moved) { // past a few pixels a press is a drag
+          if (Math.hypot(ev.clientX - view.x, ev.clientY - view.y) <= 4) return;
+          view.moved = true;
+          this.stopMove();
+          view.pivot = this.under({ clientX: view.x, clientY: view.y }) ?? this.controls.target.clone(); // what was pressed on
           canvas.setPointerCapture(ev.pointerId);
         }
-        this.tumble(turning.pivot, ev.clientX - turning.x, ev.clientY - turning.y);
-        turning.x = ev.clientX; turning.y = ev.clientY;
+        const [dx, dy] = [ev.clientX - view.x, ev.clientY - view.y];
+        if (view.button === 1) this.pan(dx, dy, view.pivot!); else this.orbit(view.pivot!, dx, dy);
+        view.x = ev.clientX; view.y = ev.clientY;
         return;
       }
       if (ev.buttons) return;
@@ -1211,35 +1330,31 @@ export class Viewer {
         this.render();
       }
     });
-    // The context menu opens when the right button comes up without having moved (a right drag pans). Not on the
+    // The context menu opens when the right button comes up without having moved (a right drag turns the view). Not on the
     // browser's contextmenu event: on Linux it comes when the button goes down, before we know it isn't a drag.
-    let right: { x: number; y: number } | null = null;
     const context = (ev: MouseEvent) => this.onContext(this.tool ? null : this.pick(ev as PointerEvent), ev);
     canvas.addEventListener("contextmenu", (ev) => ev.preventDefault()); // never the browser's own menu
     canvas.addEventListener("pointerdown", (ev) => {
-      if (ev.button === 2) right = { x: ev.clientX, y: ev.clientY };
+      if (ev.pointerType === "mouse" && ev.button === 1) ev.preventDefault(); // no autoscroll
       down = { x: ev.clientX, y: ev.clientY };
       if (ev.button === 0 && this.tool?.down?.(ev)) {
         taken = true;
         this.controls.enabled = false;
         canvas.setPointerCapture(ev.pointerId);
-      } else if (ev.button === 0) turning = { pivot: null, x: ev.clientX, y: ev.clientY, x0: ev.clientX, y0: ev.clientY };
+      } else if (!view && ev.button <= 2) view = { button: ev.button, pivot: null, moved: false, x: ev.clientX, y: ev.clientY };
     }, { capture: true }); // before OrbitControls, so a taken drag doesn't orbit
     canvas.addEventListener("pointerup", (ev) => {
-      if (ev.button === 2 && right) {
-        const click = Math.hypot(ev.clientX - right.x, ev.clientY - right.y) <= 4;
-        right = null;
-        if (click) context(ev);
-        return;
-      }
-      if (ev.button === 0) turning = null;
+      const dragged = view?.button === ev.button && view.moved;
+      const ownPress = view?.button === ev.button;
+      if (ownPress) view = null;
+      if (ev.button === 2) { if (ownPress && !dragged) context(ev); return; }
       if (taken) {
         taken = false;
         this.controls.enabled = true;
         this.tool?.up?.(ev);
         return;
       }
-      if (!down || Math.hypot(ev.clientX - down.x, ev.clientY - down.y) > 4 || ev.button !== 0) return; // a drag, not a click
+      if (dragged || !down || Math.hypot(ev.clientX - down.x, ev.clientY - down.y) > 4 || ev.button !== 0) return; // a drag, not a click
       if (this.tool) { this.tool.click(ev); return; }
       const hit = this.pick(ev);
       const same = (a: Pick) => hit && a.kind === hit.kind && a.index === hit.index;
@@ -1253,6 +1368,19 @@ export class Viewer {
       this.onSelect(this.selection);
     });
   }
+
+  /** The part's face under the pointer (edges don't get in the way), to pick a face to sketch on. */
+  pickFace(ev: PointerEvent): Pick | null {
+    if (!this.faces || !this.data) return null;
+    this.aim(ev);
+    const hit = this.raycaster.intersectObject(this.faces)[0];
+    if (!hit || hit.faceIndex == null) return null;
+    const index = this.faceOfTriangle[hit.faceIndex];
+    return { kind: "face", index, type: this.data.face_types[index], point: [hit.point.x, hit.point.y, hit.point.z] };
+  }
+
+  /** The direction the camera looks from, as a unit vector. */
+  get from(): THREE.Vector3 { return this.axes().back; }
 
   /** The regions' fills: faint, hovered or selected (the same colours as faces). */
   private paintRegions() {

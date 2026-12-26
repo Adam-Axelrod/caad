@@ -49,7 +49,7 @@ const done = async () => { const g = await gen(); await page.click("#sketch-pane
 const leave = async () => { await page.click("#sketch-panel button[title^='Leave']"); await closed(); };
 const newSketchOnTop = async () => {
   await page.click('#commands [data-command="sketch"]');
-  await page.evaluate(() => [...document.querySelectorAll(".plane-menu button.it")].find((b) => b.querySelector(".l").textContent === "Top (XY)").click());
+  await page.evaluate(() => document.querySelector('.plane-labels [data-plane="Plane.XY"]').click());
   await opened();
 };
 const startOn = async (selector, name) => { await page.evaluate((s, n) => window.caad.startSketch(s, n), selector, name); await opened(); };

@@ -891,6 +891,82 @@ def feature_values(exprs):
     return {name: _evaluate(expr, env) for name, expr in dict(exprs).items() if isinstance(expr, str) and expr.strip()}
 
 
+def feature_grips(kind, exprs):
+    """The arrows for dragging a feature's sizes in the view, in the model the last read_feature saw. `exprs`: the
+    dialog's fields as they are now {name: expression or None}. {"grips": [...]}, one per size: {"field", "value", "at": [x, y, z],
+    "dir": [x, y, z]} for a length (the arrow is at `at` + value × `dir`), or {"field", "value", "origin", "axis",
+    "from"} for an angle (`from` turned about the axis by the value); "signed" when the value may be negative. Empty
+    when the fields don't say where (yet)."""
+    import caad
+    from build123d import Vector
+    env = globals().get("_edit_env") or _env()
+    env = {**{k: getattr(caad, k) for k in ("axis", "flip", "onto", "points", "regions")}, **env}
+    exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
+    val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
+    xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
+
+    def number(name, default=None):
+        try:
+            return float(val(name)) if name in exprs else default
+        except Exception:  # noqa: BLE001 - half typed
+            return None
+
+    def faces(name):
+        v = val(name)
+        items = list(v) if isinstance(v, (list, tuple)) else [v]
+        return [f for item in items for f in item.faces()]
+
+    def middle(fs):
+        return sum((f.center(CenterOf.BOUNDING_BOX) for f in fs), Vector()) / len(fs)
+
+    out = []
+
+    def length(field, at, direction, **more):
+        value = number(field)
+        if value is not None:
+            out.append({"field": field, "value": value, "at": xyz(at), "dir": xyz(Vector(direction).normalized()), **more})
+
+    try:
+        if kind == "extrude" and "until" not in exprs:
+            fs = faces("to_extrude")
+            length("amount", middle(fs), val("dir") if "dir" in exprs else fs[0].normal_at(), signed=True)
+        elif kind == "revolve":
+            value, about = number("revolution_arc", 360.0), val("axis") if "axis" in exprs else Axis.Z
+            start = middle(faces("profiles"))
+            origin = about.position + about.direction * (start - about.position).dot(about.direction)
+            if value is not None and (start - origin).length > 1e-6:
+                out.append({"field": "revolution_arc", "value": value, "origin": xyz(origin), "axis": xyz(about.direction), "from": xyz(start)})
+        elif kind in ("fillet", "chamfer"):
+            v = val("objects")
+            edge = (list(v) if isinstance(v, (list, tuple)) else [v])[0].edges()[0]
+            at = edge.position_at(0.5)
+            owners = [edge.topo_parent] if edge.topo_parent is not None else [b.part for b in env.values() if isinstance(b, BuildPart) and b.part is not None]
+            normals = [f.normal_at(at) for o in owners for f in o.faces() if any(e.is_same(edge) for e in f.edges())]
+            away = sum(normals, Vector())  # between the faces the edge joins, out of the part
+            if normals:
+                length("radius" if kind == "fillet" else "length", at, away if away.length > 1e-3 else normals[0])
+        elif kind == "hole":
+            loc = eval(f"[{exprs['locations']}]", dict(env))[0]  # noqa: S307
+            place = Plane(loc) if hasattr(loc, "position") else Plane(Vector(*loc) if isinstance(loc, tuple) else Vector(loc))
+            length("radius", place.origin, place.x_dir)
+            shape = exprs.get("kind")
+            wide = {"CounterBoreHole": "counter_bore_radius", "CounterSinkHole": "counter_sink_radius"}.get(shape)
+            if wide:
+                length(wide, place.origin, place.y_dir)
+            if shape == "CounterBoreHole":
+                length("counter_bore_depth", place.origin - place.y_dir * (number(wide) or 0), -place.z_dir)
+            length("depth", place.origin, -place.z_dir)
+        elif kind == "plane":
+            base = val("base")
+            base = base if isinstance(base, Plane) else Plane(base)
+            if "offset" not in exprs:
+                exprs["offset"] = "0"
+            length("offset", base.origin, base.z_dir, signed=True)
+    except Exception:  # noqa: BLE001 - not a shape yet (half typed), or one without a place: no arrows
+        return {"grips": []}
+    return {"grips": out}
+
+
 class _Text:
     """Source text with ast positions (line, UTF-8 byte column) turned into string offsets."""
 

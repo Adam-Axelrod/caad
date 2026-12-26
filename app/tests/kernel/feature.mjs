@@ -403,6 +403,29 @@ with BuildPart() as p:
     check(call("sketch_regions", "nothing.sketch").name == null && call("sketch_regions", "Rectangle(3, 3)").regions.length === 0, "no sketch: no regions");
   });
 
+  test("feature_grips: where the arrows to drag a feature's sizes go", () => {
+    const src = `from build123d import *\nfrom caad import Constrained\n\nwith BuildPart() as p:\n    with BuildSketch(Plane.XY, mode=Mode.PRIVATE) as sk1:\n        with Constrained() as c:\n            rect1 = c.rectangle((0, 0), (40, 20))\n            p1 = c.point(10, 10)\n    extrude(sk1.sketch, amount=10)\n    fillet(p.edges().filter_by(Axis.Z)[0], radius=2)\n`;
+    const arrows = (kind, exprs) => call("feature_grips", kind, exprs).grips;
+    const grips = (index, kind, exprs, upto = index - 1) => { call("run", src, "part.py", upto); call("read_feature", src, index); return arrows(kind, exprs); };
+    let [g] = grips(1, "extrude", { to_extrude: "sk1.sketch", amount: "5 * 2" });
+    check(g.field === "amount" && g.value === 10 && g.at.join() === "20,10,0" && g.dir.join() === "0,0,1" && g.signed, "extrude: from the middle of the sketch, along its normal", g);
+    [g] = arrows("extrude", { to_extrude: "sk1.sketch", amount: "3", dir: "-sk1.sketch.faces()[0].normal_at()" });
+    check(g.dir[2] === -1, "opposite direction: the arrow turns", g);
+    check(arrows("extrude", { to_extrude: "sk1.sketch", amount: "3", until: "Until.LAST" }).length === 0, "through all: nothing to drag");
+    check(arrows("extrude", { to_extrude: "nothing", amount: "3" }).length === 0 && arrows("extrude", { to_extrude: "sk1.sketch", amount: "3 *" }).length === 0, "half typed: no arrow, no error");
+    [g] = arrows("revolve", { profiles: "sk1.sketch", axis: "Axis.X" });
+    check(g.value === 360 && g.origin.join() === "20,0,0" && g.from.join() === "20,10,0" && g.axis.join() === "1,0,0", "revolve: an arc about the axis, 360 by default", g);
+    [g] = arrows("plane", { base: "Plane.XZ", offset: "4" });
+    check(g.value === 4 && g.dir.join() === "0,-1,0" && g.signed, "plane: along the base's normal", g);
+    let hole = arrows("hole", { kind: "CounterBoreHole", locations: "*points(sk1)", radius: "2", counter_bore_radius: "4", counter_bore_depth: "3" });
+    check(hole.map((h) => h.field).join() === "radius,counter_bore_radius,counter_bore_depth" && hole[0].at.join() === "10,10,0" && hole[2].dir[2] === -1, "hole: its radii and depths at the first point", hole);
+    for (const [kind, field] of [["fillet", "radius"], ["chamfer", "length"]]) {
+      [g] = grips(2, kind, { objects: "p.edges().filter_by(Axis.Z)[0]", [field]: "2" });
+      const away = (g.at[0] - 20) * g.dir[0] + (g.at[1] - 10) * g.dir[1];
+      check(g.field === field && g.at[2] === 5 && Math.abs(Math.hypot(...g.dir.slice(0, 2)) - 1) < 1e-4 && Math.abs(g.dir[0] ** 2 - 0.5) < 1e-4 && away > 0, `${kind}: from the middle of the edge, out of the part between its faces`, g);
+    }
+  });
+
   test("extruding the part's own faces: added, cut and intersected; labelled face or faces", () => {
     const box = "from build123d import *\n\nwith BuildPart() as part:\n    Box(20, 20, 10)\n";
     const top = "part.faces().sort_by(Axis.Z)[-1]", sides = "part.faces().filter_by(Axis.X)";

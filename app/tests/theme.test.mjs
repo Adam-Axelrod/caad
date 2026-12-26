@@ -26,7 +26,8 @@ const PAIRS = [
   ["on-accent", "accent", TEXT], ["agent", "panel", TEXT], ["agent", "agent-soft", TEXT], ["err", "panel", TEXT], ["err", "err-soft", TEXT],
   ["ok", "panel", TEXT], ["code-keyword", "panel", TEXT], ["code-number", "panel", TEXT], ["code-string", "panel", TEXT],
   ["code-keyword", "accent-soft", TEXT], ["code-number", "accent-soft", TEXT], ["code-string", "accent-soft", TEXT],
-  ["faint", "panel", GRAPHIC], ["cons", "view-bottom", GRAPHIC], ["axis-x", "view-bottom", GRAPHIC], ["axis-y", "view-bottom", GRAPHIC],
+  ["measure", "view-bottom", 7], ["measure", "view-top", 7], // the dimension being placed: the darkest thing in a sketch
+  ["faint", "panel", GRAPHIC], ["cons", "view-bottom", GRAPHIC], ["axis-x", "view-bottom", GRAPHIC], ["axis-y", "view-bottom", GRAPHIC], ["axis-z", "view-bottom", GRAPHIC],
   ["sk-free", "view-bottom", GRAPHIC], ["sk", "view-bottom", GRAPHIC], ["plane", "view-bottom", GRAPHIC], ["edge", "part-hi", GRAPHIC],
   ["edge", "part-2", GRAPHIC], ["edge", "part-3", GRAPHIC], ["edge", "part-4", GRAPHIC], ["edge", "part-5", GRAPHIC],
   ["note-halo", "note", TEXT], ["note-halo", "agent", TEXT], ["note", "view-bottom", GRAPHIC], ["note", "note-halo", GRAPHIC],

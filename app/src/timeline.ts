@@ -14,6 +14,8 @@ export type AddKind = "plane" | "extrude" | "revolve" | "hole" | "fillet" | "cha
 
 export type TimelineHandlers = {
   rollback: (upto: number | null) => void;
+  /** Whether the bar can be dragged now (not while a dialog or the sketch editor is open). */
+  canRoll: () => boolean;
   hover: (feature: Feature | null) => void;
   edit: (feature: Feature) => void;
   remove: (feature: Feature) => void;
@@ -119,12 +121,15 @@ export function renderTimeline(el: HTMLElement, result: BuildResult | null, h: T
   const partIndex = new Map((result?.timeline?.parts ?? []).filter((p) => p.solid).map((p, i) => [p.name, i]));
   el.classList.toggle("several-parts", partIndex.size > 1);
   const last = feats.length - 1;
-  const rolledBack = result?.upto != null && result.upto < last;
+  // While the bar is dragged it stays under the pointer; the builds it asks for follow.
+  const at = dragged ?? (result?.upto != null && result.upto < last ? result.upto : last);
+  const rolledBack = at < last;
+  bindBar(el, last, h);
 
   if (!feats.length && !result?.error) {
     el.append(Object.assign(document.createElement("li"), { className: "timeline-empty", textContent: result ? "No features yet: start with Sketch (S)." : "Open a part to see its timeline." }));
   }
-  if (rolledBack && result!.upto === -1) el.append(bar(() => h.rollback(null))); // before the first feature
+  if (rolledBack && at === -1) el.append(bar(() => h.rollback(null))); // before the first feature
   feats.forEach((f) => {
     const li = document.createElement("li");
     li.className = `feature ${f.status}${f.sketch?.dof ? " under" : ""}${f.sketch?.message ? " warn" : ""}${marks.active === f.index ? " active" : ""}${marks.cursor === f.index ? " at-cursor" : ""}`;
@@ -154,7 +159,7 @@ export function renderTimeline(el: HTMLElement, result: BuildResult | null, h: T
     li.onmouseenter = () => h.hover(f);
     li.onmouseleave = () => h.hover(null);
     el.append(li);
-    if (rolledBack && f.index === result!.upto) el.append(bar(() => h.rollback(null)));
+    if (rolledBack && f.index === at) el.append(bar(() => h.rollback(null)));
   });
   if (feats.length && !rolledBack) el.append(bar(null));
   if (focused !== null) el.querySelector<HTMLElement>(`li.feature[data-index="${focused}"]`)?.focus({ preventScroll: true });
@@ -168,12 +173,55 @@ export function renderTimeline(el: HTMLElement, result: BuildResult | null, h: T
   }
 }
 
+let dragged: number | null = null; // the feature the bar is dragged to just after (-1: before the first)
+let justDragged = false; // the click that ends a drag isn't one on the bar
+
+/** Drag the bar through the timeline: the part is shown as it was after the feature above the bar. The listeners are
+ * on the list, as its rows are replaced with every build. */
+function bindBar(el: HTMLElement, last: number, h: TimelineHandlers) {
+  let from: number | null = null;
+  el.onpointerdown = (e) => {
+    if (e.button !== 0 || last < 0 || !(e.target as Element).closest(".rollback-bar") || !h.canRoll()) return;
+    e.preventDefault(); // no text selection
+    from = e.clientY;
+    const start = [...el.querySelectorAll(".rollback-bar, .feature[data-index]")].findIndex((r) => r.classList.contains("rollback-bar")) - 1;
+    const move = (ev: PointerEvent) => {
+      if (dragged === null) {
+        if (Math.abs(ev.clientY - from!) <= 3) return;
+        dragged = start;
+        el.setPointerCapture(ev.pointerId); // not before: a click must reach the bar
+        el.classList.add("rolling");
+      }
+      const rows = [...el.querySelectorAll<HTMLElement>(".feature[data-index]")];
+      const to = rows.filter((r) => { const b = r.getBoundingClientRect(); return b.top + b.height / 2 < ev.clientY; }).length - 1;
+      if (to === dragged) return;
+      dragged = to;
+      const line = el.querySelector(".rollback-bar");
+      if (line) { if (to < 0) rows[0].before(line); else rows[to].after(line); line.scrollIntoView({ block: "nearest" }); }
+      h.rollback(to === last ? null : to);
+    };
+    const up = () => {
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+      el.classList.remove("rolling");
+      if (dragged === null) return;
+      dragged = null;
+      justDragged = true;
+      setTimeout(() => { justDragged = false; });
+    };
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+  };
+}
+
 /** The rollback bar: new features go here. Rolled back, a click on it shows the whole part again. */
 function bar(toEnd: (() => void) | null) {
   const li = document.createElement("li");
   li.className = `rollback-bar${toEnd ? " back" : ""}`;
-  li.title = toEnd ? "Rolled back: new features go here. Click to show the whole part" : "End of the part: new features go here";
+  li.title = toEnd ? "Rolled back: new features go here. Drag to another point, or click to show the whole part" : "End of the part: new features go here. Drag up to see how it looked earlier";
   li.innerHTML = toEnd ? "<span>Show all</span>" : "";
-  if (toEnd) li.onclick = toEnd;
+  if (toEnd) li.onclick = () => { if (!justDragged) toEnd(); };
   return li;
 }

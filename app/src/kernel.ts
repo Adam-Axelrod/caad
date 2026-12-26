@@ -205,6 +205,11 @@ export type SelectInfo = { items: SelectedItem[]; selectors: Selector[]; gen: nu
 type Waiter = { resolve: (r: any) => void; reject: (e: Error) => void };
 type PendingBuild = Waiter & { src: string; filename: string; upto: number | null; editing: number | null };
 
+/** A size of a feature to drag in the view (feature_grips in caad_kernel.py): a length along `dir` from `at`, or an
+ * angle about `axis` through `origin`, from the point `from`. */
+export type FeatureGrip = { field: string; value: number; signed?: boolean }
+  & ({ at: number[]; dir: number[] } | { origin: number[]; axis: number[]; from: number[] });
+
 export class Kernel {
   // The PC service's kernel when it serves the page, else the page's own in a worker (its name: see site.ts).
   private worker: KernelPort = SERVICE !== null ? new ServiceKernel(() => this.onAgain())
@@ -437,6 +442,11 @@ export class Kernel {
   /** Values of edited expressions, in the model the last readFeature saw. */
   featureValues(exprs: Record<string, string>): Promise<Record<string, Value>> {
     return this.call("feature_values", [exprs]);
+  }
+
+  /** Where the arrows for dragging a feature's sizes go, with the dialog's fields as they are now. */
+  async featureGrips(kind: string, exprs: Record<string, string>): Promise<FeatureGrip[]> {
+    return (await this.call<{ grips: FeatureGrip[] }>("feature_grips", [kind, exprs])).grips;
   }
 
   /** Resolves when the kernel has loaded. */

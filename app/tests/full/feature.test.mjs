@@ -361,9 +361,9 @@ step("+ Plane on the selected top face, offset; ✎ Sketch on it; it hides once 
 
   check(await page.evaluate(() => window.caad.state.selection.length === 0), "nothing is selected");
   await page.click('#commands [data-command="sketch"]');
-  const offered = await page.$$eval(".plane-menu button.it .l", (b) => b.map((x) => x.textContent));
-  check(offered.join() === "Top (XY),Front (XZ),Right (YZ),pl1,Or select a flat face first, then S", "Sketch offers the standard planes and pl1", offered);
-  await page.evaluate(() => [...document.querySelectorAll(".plane-menu button.it")].find((b) => b.querySelector(".l").textContent === "pl1").click());
+  const offered = await page.$$eval(".plane-labels button", (b) => b.map((x) => x.textContent));
+  check(offered.join() === "Top (XY),Front (XZ),Right (YZ),pl1", "Sketch offers the standard planes and pl1", offered);
+  await page.evaluate(() => document.querySelector('.plane-labels [data-plane="pl1"]').click());
   await page.waitForFunction(() => window.caad.sketcher.active, { timeout: 60_000 });
   check(await page.evaluate(() => Math.abs(window.caad.sketcher.plane.origin[2] - 10) < 1e-6), "the sketch is on pl1 (z = 10)");
   await page.click('#commands [data-tool="circle"]');

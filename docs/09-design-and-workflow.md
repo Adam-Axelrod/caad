@@ -48,6 +48,13 @@ Every modelling action follows the same loop, in every mode:
 
 Select-first and command-first both work and end in the same dialog: selecting a face and pressing <kbd>E</kbd> equals pressing <kbd>E</kbd> and then picking the face — as the sketch editor's Dimension tool already does with entities. <kbd>Esc</kbd> always backs out one step: cancel the tool, then clear the selection.
 
+### Working in the view (this fork)
+
+- **Sketch** (<kbd>S</kbd>) with nothing selected shows the origin's planes (side by side from the origin along its axes, not through each other) and the part's plane features in the view, named; click one, or a flat face of the part (a face comes before a plane in front of it). <kbd>Esc</kbd> or <kbd>S</kbd> again cancels (`plane-picker.ts`).
+- **Arrows for sizes:** a feature's dialog shows an arrow for each of its sizes (extrude depth, fillet radius, chamfer distance, hole radii and depths, plane offset; an arc for a revolve's angle). Dragging one fills in the field and the preview follows; typing in the field moves the arrow. The kernel says where they go (`feature_grips`), `FeatureHandle` in `handles.ts` draws them.
+- **The timeline's bar** can be dragged: the part is shown as it was at each point the bar passes, and new features go where it is left. A click on it, or dragging it to the end, shows the whole part.
+- **The dimension being placed** is the strongest thing in a sketch (`--measure`, wide lines, larger arrows), so its shortest, horizontal and vertical forms are easy to tell apart.
+
 ### Modes
 
 Part, sketch, and later slicing, are **modes of one layout** (parts and mates need no mode of their own: [08](08-parts-and-mates.md)): the same places for the toolbar, the panels, the selection and the dialogs; only the commands in the toolbar change. Entering a mode never rearranges the screen.

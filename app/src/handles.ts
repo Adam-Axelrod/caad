@@ -6,6 +6,7 @@ import * as THREE from "three";
 import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
 import { token } from "./theme";
+import type { FeatureGrip } from "./kernel";
 import type { Viewer } from "./viewer";
 
 type Range = [number, number] | null;
@@ -23,10 +24,23 @@ export type HandleSpec = {
 
 const svg = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
 const TWO_WAYS = svg("M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4");
+const ONE_WAY = svg("M4 12h15M12 5l7 7-7 7");
 const FOUR_WAYS = svg("M3 12h18M12 3v18M6 9l-3 3 3 3M18 9l3 3-3 3M9 6l3-3 3 3M9 18l3 3 3-3");
 const rad = THREE.MathUtils.degToRad;
 const clamp = (v: number, r: Range) => (r ? Math.min(Math.max(v, r[0]), r[1]) : v);
 const atEnd = (v: number, r: Range) => (r && v >= r[1] ? " · max" : r && v <= r[0] ? " · min" : "");
+
+/** How far along `dir` from `anchor` the point nearest a pointer's ray is; null when looking straight along it. */
+function alongRay(ray: THREE.Ray, anchor: THREE.Vector3, dir: THREE.Vector3): number | null {
+  const w = anchor.clone().sub(ray.origin), b = dir.dot(ray.direction), s = 1 - b * b;
+  return s < 0.01 ? null : (b * ray.direction.dot(w) - dir.dot(w)) / s;
+}
+
+/** The step a drag goes in at a place: round values, finer when zoomed in. */
+function roundStep(viewer: Viewer, at: THREE.Vector3): number {
+  const px = 2 * viewer.pixelSize(at);
+  return [0.01, 0.1, 0.5, 1, 5, 10, 50].find((s) => s >= px) ?? 100;
+}
 
 type Drawn = THREE.Mesh | LineSegments2;
 /** Where a grip is, the direction its arrows point (null: every way) and its label. */
@@ -35,6 +49,10 @@ type Spot = { at: THREE.Vector3; along: THREE.Vector3 | null; text: string };
 export abstract class Handle {
   protected at: number[]; // the values shown
   protected dragging = false;
+  /** A grip is held down: the handle must stay. */
+  held = false;
+  /** Grips past the view's edge stay just inside it, so they can always be dragged. */
+  protected keepInView = false;
   private group = new THREE.Group();
   private moving: Drawn[] = []; // drawn again when the values change
   private el = document.createElement("div"); // clips the grips to the view
@@ -97,7 +115,8 @@ export abstract class Handle {
   private place() {
     this.grips.forEach(({ button, label }, i) => {
       const { at, along, text } = this.spot(i);
-      const p = this.viewer.toScreen(at);
+      const p = this.viewer.toScreen(at), { clientWidth: w, clientHeight: h } = this.viewer.canvas;
+      if (this.keepInView) { p.x = Math.min(Math.max(p.x, 22), w - 22); p.y = Math.min(Math.max(p.y, 22), h - 22); }
       let turn = 0;
       if (along) {
         const step = along.clone().setLength(20 * this.viewer.pixelSize(at));
@@ -105,8 +124,9 @@ export abstract class Handle {
         turn = Math.atan2(b.y - a.y, b.x - a.x);
       }
       button.style.transform = `translate(${p.x}px, ${p.y}px) translate(-50%, -50%) rotate(${turn}rad)`;
-      label.style.transform = `translate(${p.x + 22}px, ${p.y}px) translate(0, -50%)`;
       label.textContent = text;
+      const left = this.keepInView && p.x + 26 + label.offsetWidth > w; // no room on its right
+      label.style.transform = left ? `translate(${p.x - 22}px, ${p.y}px) translate(-100%, -50%)` : `translate(${p.x + 22}px, ${p.y}px) translate(0, -50%)`;
     });
   }
 
@@ -138,6 +158,7 @@ export abstract class Handle {
       if (ev.button !== 0) return;
       ev.preventDefault(); // the focus stays in an open dialog
       move = this.press(grip, ev);
+      this.held = true;
       button.setPointerCapture(ev.pointerId);
       button.classList.add("dragging");
     });
@@ -151,6 +172,7 @@ export abstract class Handle {
     const release = (cancelled: boolean) => {
       if (!move) return;
       move = null;
+      this.held = false;
       button.classList.remove("dragging");
       const moved = this.dragging;
       this.dragging = false;
@@ -159,10 +181,6 @@ export abstract class Handle {
     };
     button.addEventListener("pointerup", () => release(false));
     button.addEventListener("pointercancel", () => release(true));
-    button.addEventListener("wheel", (ev) => { // zooming with the pointer on the grip
-      ev.preventDefault();
-      this.viewer.canvas.dispatchEvent(new WheelEvent("wheel", ev));
-    }, { passive: false });
   }
 }
 
@@ -224,15 +242,7 @@ export class TurnHandle extends Handle {
    * follows the pointer round the arc from every side, also when the arc is seen nearly edge-on. Whole degrees, or
    * where the range stops it. */
   private nearest(x: number, y: number): number {
-    const off = (v: number) => { const p = this.viewer.toScreen(this.point(v)); return Math.hypot(p.x - x, p.y - y); };
-    let best = this.at[0], d = off(best);
-    for (const step of [10, 1]) {
-      for (let n = 0; n < 60; n++) {
-        const [v, e] = [best - step, best + step].map((c) => clamp(c, this.range)).map((c) => [c, off(c)]).sort((p, q) => p[1] - q[1])[0];
-        if (e >= d - 1e-6) break;
-        best = v; d = e;
-      }
-    }
+    let best = nearestOn(this.viewer, (v) => this.point(v), this.at[0], this.range, x, y);
     if (best === this.at[0]) return best; // not a whole degree yet: a typed 22.5 stays
     best = clamp(Math.round(best), this.range);
     return this.range || Math.abs(best) <= 360 ? best : best % 360;
@@ -327,8 +337,7 @@ export class SlideHandle extends Handle {
     const from = [...this.at], anchor = this.point(grip, from);
     const moves = this.out ? [0, 1] : [grip];
     const first = this.pointed(down, anchor, moves);
-    const px = 2 * this.viewer.pixelSize(anchor);
-    const step = [0.01, 0.1, 0.5, 1, 5, 10, 50].find((s) => s >= px) ?? 100; // round values, finer when zoomed in
+    const step = roundStep(this.viewer, anchor);
     return (ev: PointerEvent) => {
       const now = this.pointed(ev, anchor, moves);
       if (!first || !now) return null;
@@ -344,10 +353,7 @@ export class SlideHandle extends Handle {
   /** How far along the ways `moves` from `anchor` the pointer is; null when the view looks straight along the way. */
   private pointed(ev: PointerEvent, anchor: THREE.Vector3, moves: number[]): number[] | null {
     const ray = this.viewer.ray(ev);
-    const along = (dir: THREE.Vector3) => { // the point of a line through the anchor nearest the pointer's ray
-      const w = anchor.clone().sub(ray.origin), b = dir.dot(ray.direction), s = 1 - b * b;
-      return s < 0.01 ? null : (b * ray.direction.dot(w) - dir.dot(w)) / s;
-    };
+    const along = (dir: THREE.Vector3) => alongRay(ray, anchor, dir);
     const dirs = moves.map((i) => this.ways[i].dir);
     if (dirs.length === 1) { const t = along(dirs[0]); return t === null ? null : [t]; }
     const n = dirs[0].clone().cross(dirs[1]);
@@ -359,4 +365,87 @@ export class SlideHandle extends Handle {
     }
     return q && dirs.map((d) => q.clone().sub(anchor).dot(d));
   }
+}
+
+/** The gap between an arrow's line and its round grip, in pixels: the grip never covers the edge it starts at. */
+const GAP_PX = 24;
+
+/**
+ * The arrows for a feature's sizes while its dialog is open (docs/09): a line from where the size starts to where it
+ * ends, with a grip to drag past its end; an angle is an arc about its axis. `at`: where the part is shown.
+ */
+export class FeatureHandle extends Handle {
+  constructor(viewer: Viewer, spec: Omit<HandleSpec, "part">, private sizes: FeatureGrip[], private at4: THREE.Matrix4 | null) {
+    super(viewer, { ...spec, part: "" });
+    this.keepInView = true;
+    this.start(sizes.map((s) => ("dir" in s ? ONE_WAY : TWO_WAYS)));
+  }
+
+  private world(p: number[]) { const v = new THREE.Vector3(...p); return this.at4 ? v.applyMatrix4(this.at4) : v; }
+  private way(d: number[]) { const v = new THREE.Vector3(...d); return this.at4 ? v.transformDirection(this.at4) : v; }
+
+  /** Where size `i` ends at value `v`. */
+  private end(i: number, v: number): THREE.Vector3 {
+    const s = this.sizes[i];
+    if ("dir" in s) return this.world(s.at).addScaledVector(this.way(s.dir), v);
+    const o = this.world(s.origin);
+    return this.world(s.from).sub(o).applyAxisAngle(this.way(s.axis), rad(v)).add(o);
+  }
+
+  protected drawFixed() { /* everything follows the values */ }
+
+  protected drawMoving() {
+    return this.sizes.flatMap((s, i) => {
+      const v = this.at[i];
+      if ("dir" in s) return Math.abs(v) > 1e-6 ? this.line([this.end(i, 0), this.end(i, v)], 3) : [];
+      const n = Math.max(2, Math.ceil(Math.abs(v) / 3)), o = this.world(s.origin);
+      const arc = Array.from({ length: n + 1 }, (_, k) => this.end(i, (v * k) / n));
+      return [...this.line(arc, 3), ...this.area([o, ...arc])];
+    });
+  }
+
+  protected spot(i: number): Spot {
+    const s = this.sizes[i], v = this.at[i], at = this.end(i, v);
+    if (!("dir" in s)) return { at, along: this.end(i, v + 1).sub(this.end(i, v - 1)), text: `${+v.toFixed(1)}°` };
+    const along = this.way(s.dir).multiplyScalar(v < 0 ? -1 : 1);
+    return { at: at.addScaledVector(along, GAP_PX * this.viewer.pixelSize(at)), along, text: `${+v.toFixed(2)} mm` };
+  }
+
+  protected press(i: number, down: PointerEvent) {
+    const s = this.sizes[i], from = [...this.at];
+    const put = (v: number) => from.map((x, k) => (k === i ? v : x));
+    if (!("dir" in s)) {
+      const p = this.viewer.toScreen(this.end(i, from[i]));
+      return (ev: PointerEvent) => {
+        const v = Math.round(nearestOn(this.viewer, (a) => this.end(i, a), this.at[i], [1, 360], p.x + ev.clientX - down.clientX, p.y + ev.clientY - down.clientY));
+        return put(v);
+      };
+    }
+    const anchor = this.end(i, from[i]), dir = this.way(s.dir), step = roundStep(this.viewer, anchor);
+    const first = alongRay(this.viewer.ray(down), anchor, dir);
+    return (ev: PointerEvent) => {
+      const now = alongRay(this.viewer.ray(ev), anchor, dir);
+      if (first === null || now === null) return null;
+      if (Math.abs(now - first) < step / 2) return put(from[i]); // not a step yet: a typed 2.35 stays
+      let v = +(Math.round((from[i] + now - first) / step) * step).toFixed(2);
+      if (!s.signed) v = Math.max(v, step); // a radius or depth stays a size
+      else if (!v && s.field !== "offset") v = from[i] < 0 ? -step : step; // nothing to extrude at 0
+      return put(v);
+    };
+  }
+}
+
+/** The value whose point is nearest a place on the screen, searched from `from`: the grip follows the pointer round
+ * an arc from every side, also when it is seen nearly edge-on. */
+function nearestOn(viewer: Viewer, point: (v: number) => THREE.Vector3, from: number, range: Range, x: number, y: number): number {
+  const off = (v: number) => { const p = viewer.toScreen(point(v)); return Math.hypot(p.x - x, p.y - y); };
+  let best = from, d = off(best);
+  for (const step of [10, 1]) {
+    for (let n = 0; n < 60; n++) {
+      const [v, e] = [best - step, best + step].map((c) => clamp(c, range)).map((c) => [c, off(c)]).sort((p, q) => p[1] - q[1])[0];
+      if (e >= d - 1e-6) break;
+      best = v; d = e;
+    }
+  }
+  return best;
 }

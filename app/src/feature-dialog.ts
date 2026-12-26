@@ -1,7 +1,7 @@
 // Feature dialog: edit a feature's arguments as expressions, with a live preview (docs/05-feature-model.md).
 // The kernel reads the feature and patches only the changed arguments; this panel just shows fields.
 import { featureIcon, icon } from "./icons";
-import type { FeatureDetail, FeatureField, Kernel, SketchRegions } from "./kernel";
+import type { FeatureDetail, FeatureField, FeatureGrip, Kernel, SketchRegions } from "./kernel";
 
 const PREVIEW_DELAY_MS = 250;
 
@@ -20,6 +20,8 @@ export type FeatureDialogHost = {
   selection: (kind: "edge" | "face" | "any") => string | null;
   /** Show the regions of the sketch field's sketch in the view to pick (null: none); a click calls `toggle`. */
   regions: (r: SketchRegions | null, toggle: (index: number) => void) => void;
+  /** Show the arrows to drag the feature's sizes with (`index`: the feature in the preview); null: closed. */
+  grips: (grips: FeatureGrip[] | null, index: number) => void;
 };
 
 /** A sketch field's expression that uses a sketch (sk1.sketch, regions(sk1, …)) rather than the part's faces. */
@@ -58,7 +60,6 @@ export class FeatureDialog {
   /** The mate being edited (its feature's index in the preview), or null. */
   get mate(): number | null { return this.detail?.kind === "mate" ? this.shownAt : null; }
 
-  /** Fill in fields from outside the dialog (a mate's handle dragged in the view), as if typed. */
   /** A field's expression as the dialog has it now (null: none). */
   expr(name: string): string | null { return this.exprs.get(name) ?? null; }
 
@@ -66,14 +67,44 @@ export class FeatureDialog {
   note(text: string) { this.noteText = text; this.say(text); }
   private noteText = "";
 
+  /** Fields while their arrow is dragged in the view: like `set`, but a preview starts only when the one before it is
+   * shown, so the model keeps up with the pointer instead of waiting for it to stop. */
+  drag(values: Record<string, string>) {
+    if (!this.detail) return;
+    this.fill(values);
+    clearTimeout(this.timer);
+    if (this.previewing) this.again = true;
+    else void this.follow();
+  }
+  private previewing = false;
+  private again = false;
+  private async follow() {
+    this.previewing = true;
+    try { do { this.again = false; await this.preview(); } while (this.again && this.detail); }
+    finally { this.previewing = false; }
+  }
+
+  /** Fill in fields from outside the dialog (a handle dragged in the view), as if typed. */
   set(values: Record<string, string>) {
     if (!this.detail) return;
+    this.fill(values);
+    this.schedule(0);
+  }
+
+  private fill(values: Record<string, string>) {
     for (const [name, expr] of Object.entries(values)) {
       this.assign(name, expr);
       const input = this.el.querySelector<HTMLInputElement>(`[data-field="${name}"] input`);
       if (input) input.value = expr;
+      if (input) input.closest("[data-field]")!.querySelector(".value")?.remove(); // of the expression before
     }
-    this.schedule(0);
+  }
+
+  /** Put the cursor in a field, its value selected: typing replaces it. */
+  focus(name: string) {
+    const input = this.el.querySelector<HTMLInputElement>(`[data-field="${name}"] input`);
+    input?.focus();
+    input?.select();
   }
 
   /** Open for a feature; `newSrc` when it's a new feature that exists only in that (unsaved) source, `preset` fields
@@ -89,7 +120,10 @@ export class FeatureDialog {
     for (const [name, expr] of Object.entries(preset)) this.assign(name, expr);
     this.render();
     this.el.hidden = false;
-    this.el.querySelector<HTMLInputElement>("input[type=text]")?.focus();
+    document.body.classList.add("docked"); // shows the dock now (the page's observer is a moment later), so the field can take the focus
+    const size = this.created && this.el.querySelector<HTMLElement>('[data-type="number"]')?.dataset.field;
+    if (size) this.focus(size); // a new feature: type its size, or drag its arrow
+    else this.el.querySelector<HTMLInputElement>("input[type=text]")?.focus();
     this.schedule(0);
   }
 
@@ -236,6 +270,11 @@ export class FeatureDialog {
     return `<div class="row" data-field="${esc(f.name)}" data-type="${f.type}"><label title="${esc(f.name)}">${esc(f.label)}</label><span class="input">${input}</span>${value}</div>`;
   }
 
+  /** The expressions of the fields in use. */
+  private shownExprs(): Record<string, string> {
+    return Object.fromEntries(this.detail!.fields!.flatMap((f) => { const e = this.shown(f) ? this.exprs.get(f.name) : null; return e ? [[f.name, e]] : []; }));
+  }
+
   /** Arguments that differ from the code: {name: expression, or null to remove}. */
   private changes(): Record<string, string | null> {
     const out: Record<string, string | null> = {};
@@ -296,6 +335,9 @@ export class FeatureDialog {
     // Closed or changed meanwhile: a stale preview build would replace the rebuild that OK started.
     if (seq !== this.seq) return;
     this.shownAt = now.index;
+    const grips = d.kind === "mate" ? [] : await this.host.kernel.featureGrips(d.kind, this.shownExprs()).catch(() => []);
+    if (seq !== this.seq || !this.detail) return;
+    this.host.grips(grips, now.index);
     const error = await this.host.preview(now.src, now.index);
     if (seq !== this.seq || !this.detail) return;
     this.say(error ? `Preview: ${error}` : this.noteText, !!error);
@@ -355,6 +397,7 @@ export class FeatureDialog {
 
   private close() {
     this.host.regions(null, () => {});
+    this.host.grips(null, -1);
     clearTimeout(this.timer);
     this.seq++;
     this.detail = null;
