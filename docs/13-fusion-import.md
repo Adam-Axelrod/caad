@@ -28,13 +28,19 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Body | A part of its own, under Fusion's name |
 | Construction plane at an offset | The sketches on it are on `<what it is offset from>.offset(<its formula>)`; other construction planes, axes and points only give positions |
 | Split body | The new body starts as a copy; each copy is cut (`plane_through` a sketch line) |
-| Mirror into the same body | The same feature |
+| Revolve | `revolve(<regions>, axis=…)`: about Z, X, Y, a line of a sketch (`axis(sk, line)`), else a fixed axis. Symmetric or two-sided: the sketch turned to where it starts (`.rotate(axis, -60)`) |
+| Pattern of steps | The step gets a name, `cut1 = extrude(…)`, and is repeated: `linear_pattern(cut1, …)`, `circular_pattern(cut1, …)`. A total distance becomes a spacing |
+| Pattern of bodies | A part for each copy; its place keeps the formula, the number of parts doesn't |
+| Mirror | Of steps: `mirror(cut1, about=…)`. Of a body: into the same part, or a part of its own |
+| Combine | `add(<tool>.part, mode=…)` in the target; a tool that Fusion uses up is a `Mode.PRIVATE` part (docs/08) |
 | Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
 | Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
 | Linked design | A design of its own, inserted; its revolute joint a `revolute()` mate, checked against Fusion's position |
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.
+
+Which bodies a step made, and which one a combine used up, comes from the bodies the file keeps after every step.
 
 ## Following size changes
 
@@ -48,7 +54,7 @@ Two things that only happen to be in the same place can't be told apart, so chec
 
 ## Not yet
 
-- Steps: revolve, patterns of features or bodies, combine, sweep, loft, thread, taper, thin and surface extrudes, extrudes to or from a face, joints other than revolute. Each is reported as missing, and later steps that need it may be too.
+- Steps: patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, loft, thread, taper, thin and surface extrudes, extrudes to or from a face, joints other than revolute. Each is reported as missing, and later steps that need it may be too.
 - Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Holes: threads, slots, "to" a face, and the pointed bottom of a blind counterbore or countersink. Shells: walls both ways or of several thicknesses, open faces that aren't flat.
 - Splines and text in sketches; the distance between concentric arcs.

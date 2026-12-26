@@ -25,7 +25,7 @@ import math
 import sys
 import warnings
 
-__all__ = ["Constrained", "assembly", "axis", "color", "drilled_hole", "edges_of", "facing", "fastened", "flip", "onto", "place", "placements", "planar",
+__all__ = ["Constrained", "assembly", "axis", "circular_pattern", "color", "drilled_hole", "edges_of", "facing", "fastened", "flip", "linear_pattern", "onto", "place", "placements", "planar",
            "plane_on", "plane_through", "points", "regions", "revolute", "shell", "slider", "step_body"]
 
 TOLERANCE = 1e-3  # stored geometry is rounded to 0.001 mm
@@ -814,6 +814,56 @@ def drilled_hole(radius, depth=None, tip_angle=118):
     down = lambda z: Plane((0, 0, -z), z_dir=(0, 0, -1))  # noqa: E731
     tip = Solid.make_cone(radius, 0, radius / math.tan(math.radians(tip_angle / 2)), down(depth))
     return insert(Solid.make_cylinder(radius, depth, down(0)).fuse(tip), mode=Mode.SUBTRACT)
+
+
+def _steps(count, both):
+    """The numbers of a row's copies, 0 the original: 0, 1, 2 for three; -1, 0, 1 for three on both sides (-1 to 2 for four)."""
+    n = round(count)
+    if n < 1 or abs(n - count) > 1e-6:
+        raise ValueError(f"A pattern's count is a whole number, 1 or more (the original counts too), not {count}.")
+    first = -((n - 1) // 2) if both else 0
+    return range(first, first + n)
+
+
+def _repeat(objects, moves, mode):
+    """Copies of `objects`, each moved by one of `moves` (functions), put into the part so far when there is one."""
+    from build123d import BuildPart, Mode, ShapeList, insert
+    shapes = [objects] if hasattr(objects, "moved") else list(objects or [])
+    if not shapes:
+        raise ValueError("There is nothing to repeat: give the pattern what a step returned (`cut1 = extrude(...)`).")
+    out = ShapeList(move(s) for move in moves for s in shapes)
+    if out and BuildPart._get_context() is not None:
+        insert(out, mode=mode or Mode.ADD)
+    return out
+
+
+def linear_pattern(objects, direction, count, spacing, direction2=None, count2=1, spacing2=0, both=False, both2=False, skip=(), mode=None):
+    """Repeat a step in a row or a grid: `cut1 = extrude(..., mode=Mode.SUBTRACT)`, then `linear_pattern(cut1, Axis.X,
+    count=4, spacing=15, mode=Mode.SUBTRACT)`. `count` includes the original, which stays where it is; `mode` is the
+    step's own (adding when left out). `direction2`, `count2` and `spacing2` make a grid; `both` and `both2` put copies on both
+    sides; `skip` leaves some out by their number: `skip=[2]`, in a grid `skip=[(1, 1)]`."""
+    from build123d import Location, Vector
+    way = lambda d: Vector(getattr(d, "direction", d)).normalized()  # noqa: E731
+    second = _steps(count2, both2) if direction2 is not None else [0]
+    left = {tuple(s) if isinstance(s, (tuple, list)) else (s, 0) for s in skip} | {(0, 0)}
+    a, b = way(direction), way(direction2) if direction2 is not None else Vector()
+    at = []
+    for i in _steps(count, both):
+        for j in second:
+            v = a * (i * spacing) + b * (j * spacing2)
+            if (i, j) not in left and v.length > TOLERANCE and not any((v - w).length < TOLERANCE for w in at):
+                at.append(v)
+    return _repeat(objects, [lambda s, v=v: s.moved(Location(v)) for v in at], mode)
+
+
+def circular_pattern(objects, axis, count, angle=360, both=False, skip=(), mode=None):
+    """Repeat a step around an axis: `cut1 = extrude(..., mode=Mode.SUBTRACT)`, then `circular_pattern(cut1, Axis.Z,
+    count=6, mode=Mode.SUBTRACT)`. `count` includes the original; `mode` is the step's own (adding when left out). They are
+    spread evenly over the full circle, or from the first to the last over `angle` (negative: the other way);
+    `both` puts copies on both sides, `skip=[2]` leaves some out by their number."""
+    steps = _steps(count, both)
+    turn = angle / len(steps) if abs(abs(angle) - 360) < 1e-6 else angle / max(len(steps) - 1, 1)
+    return _repeat(objects, [lambda s, k=k: s.rotate(axis, k * turn) for k in steps if k and k not in skip], mode)
 
 
 def facing(part, direction):

@@ -117,6 +117,52 @@ def marks(g):
     return [o] + ([(o[0] + v["radius"] * math.cos(t), o[1] + v["radius"] * math.sin(t)) for t in (v["start"], v["end"])] if g["kind"] == "arc" else [])
 
 
+def births(doc, scope):
+    """{feature id: the ids of the bodies it made} of one component: the file keeps the bodies after each step, as
+    changes back from the finished ones."""
+    evals = {e["id"]: e for e in doc["design"].get("evaluations") or [] if e.get("scope") == scope}
+    after = {e["of"]["value"]["value"]["value"]: i for i, e in evals.items()
+             if e["of"]["kind"] == "state" and e["of"]["value"].get("kind") == "after" and e["of"]["value"]["value"].get("kind") == "feature"}
+    known = {}
+    first = {}  # evaluation id -> the feature whose state it goes back from
+
+    def bodies(i):
+        chain = []
+        while i not in known:
+            content = evals[i]["content"]
+            base = content.get("base") or {}
+            chain.append((i, content.get("delta") or {}))
+            if base.get("kind") == "evaluation" and base["value"] in evals:
+                i = base["value"]
+                continue
+            v = base.get("value") or {}
+            last = (v.get("value") or {}).get("value") if isinstance(v, dict) else None
+            ends = {b["id"] for b in doc["geometry"]["bodies"]}
+            known[None] = ends
+            if last:
+                first[last] = ends
+            i = None
+        got = known[i]
+        for j, delta in reversed(chain):
+            got = (got - {r["value"] for r in delta.get("removed") or [] if r["kind"] == "body"}) | {b["id"] for b in (delta.get("records") or {}).get("bodies") or []}
+            known[j] = got
+        return got
+    try:
+        states = {f: bodies(i) for f, i in after.items()}
+    except (KeyError, TypeError, AttributeError):
+        return {}
+    states |= {f: s for f, s in first.items() if f not in states}
+    out, before = {}, set()
+    for c in doc["design"]["containers"]:
+        for m in c["value"].get("members") or [] if c["value"].get("kind") == "timeline" else []:
+            now = states.get(m.get("value"))
+            if now is not None:
+                if now - before:
+                    out[m["value"]] = now - before
+                before = now
+    return out
+
+
 # --- One design ----------------------------------------------------------------------------------------
 
 class Design:
@@ -144,14 +190,19 @@ class Design:
         self.user = {}
         self.datums = []  # construction planes at an offset: (normal, how far along it, the offset)
         self.drills = {}  # sketch id -> the points of it that hole steps use
+        self.used = set()  # parts a combine used up
+        self.now = None  # the step being written: its feature id
+        self.made = {}  # feature id -> [(part, block, chunk)] it wrote
+        self.born = births(doc, scope)  # feature id -> the bodies it made
+        self.kinds = {k: self.features[f]["definition"]["operation"]["kind"] for f, ks in self.born.items() for k in ks if f in self.features}
         self.placed = {}  # occurrence id -> (part, transform)
 
     # Code so far
 
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
-        body = "\n".join(self.render(self.blocks))
-        used = {n for n in ("Constrained", "regions", "edges_of", "facing", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole") if re.search(rf"\b{n}\(", body)}
+        body = "\n".join(self.render(self.blocks, self.used))
+        used = {n for n in ("Constrained", "regions", "edges_of", "facing", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole", "linear_pattern", "circular_pattern") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -159,13 +210,13 @@ class Design:
         return [f"from designs.{m} import {n}" for m, n in sorted(self.imported)] if getattr(self, "imported", None) else []
 
     @staticmethod
-    def render(blocks):
+    def render(blocks, used=()):
         out, seen = [], set()
         for part, chunks in blocks:
             if part is None:
                 out += ["\n".join(chunks), ""]
                 continue
-            out.append(f"with {part}:" if part in seen else f"with BuildPart() as {part}:")
+            out.append(f"with {part}:" if part in seen else f"with BuildPart({'mode=Mode.PRIVATE' if part in used else ''}) as {part}:")
             seen.add(part)
             out.append("\n\n".join("\n".join("    " + ln if ln else "" for ln in ch.split("\n")) for ch in chunks))
             out.append("")
@@ -176,6 +227,7 @@ class Design:
             self.blocks[-1][1].append(code)
         else:
             self.blocks.append([part, [code]])
+        self.made.setdefault(self.now, []).append((part, len(self.blocks) - 1, len(self.blocks[-1][1]) - 1))
 
     def run(self):
         """Build what's written so far; the kernel's result."""
@@ -190,13 +242,15 @@ class Design:
     def attempt(self, what):
         """Run `what`, and build; undo what it wrote when it fails."""
         blocks = [[p, list(c)] for p, c in self.blocks]
-        parts, sk = {k: set(v) for k, v in self.parts.items()}, dict(self.sk)
+        parts, sk, used = {k: set(v) for k, v in self.parts.items()}, dict(self.sk), set(self.used)
+        self.made.pop(self.now, None)
         try:
             what()
             if self.blocks:
                 self.run()
         except Exception:
-            self.blocks, self.parts, self.sk = blocks, parts, sk
+            self.blocks, self.parts, self.sk, self.used = blocks, parts, sk, used
+            self.made.pop(self.now, None)
             if any(p for p, _ in blocks):
                 self.run()  # the model as it was, for the next step
             raise
@@ -349,6 +403,7 @@ class Design:
     def face_on(self, plane):
         """What plane_on() is given for this plane: a wall an earlier sketch draws in it, or a face the parts have in it. Fusion's file doesn't say (in a way we can read) which
         face a sketch was drawn on; any face in its plane moves with it as long as they stay in one plane."""
+        from build123d import Axis
         if not self.built():
             return None
         for draft in (False, True):  # a wall drawn in an earlier sketch: surer than finding the face again
@@ -362,8 +417,9 @@ class Design:
                         return f"{sk['name']}, {name}"
             if not draft:
                 found = self.faces_in(plane)
-                if found:
-                    return min(found, key=len)
+                if found:  # by its place along the plane's normal rather than across it, or by size
+                    up = next((k for k in "XYZ" if abs(plane.z_dir.dot(getattr(Axis, k).direction)) > 1 - 1e-6), None)
+                    return min(found, key=lambda e: (not (up and re.search(rf"_by\(Axis\.{up}\)\[-?\d+\]$", e)), len(e)))
         return None
 
     def faces_in(self, plane):
@@ -690,6 +746,8 @@ class Design:
             if o["kind"] == "frame":
                 axis = {"origin": "c.origin", "x_axis": "c.x_axis", "y_axis": "c.y_axis"}.get(o["value"])
                 if axis:
+                    if axis == "c.origin":
+                        at.setdefault(axis, (0, 0))
                     return axis, "point" if o["value"] == "origin" else "line", None, True
             e = self.entities.get(o.get("value")) if o["kind"] == "entity" else None
             if e is None:
@@ -942,6 +1000,15 @@ class Design:
                 out[k] = v
         return out
 
+    def newborn(self, shape, among=None):
+        """The bodies a new solid is: those this step made in Fusion, and the ones split off it later."""
+        near = self.keys(shape)
+        mine = self.born.get(self.now)
+        if not mine:
+            return set(near)
+        mine = mine if among is None else among
+        return set(mine) | {k for k in near if self.kinds.get(k, "split") == "split"}
+
     def resolved(self, ref):
         return {r["value"] for p in picks(ref) for r in p.get("resolved") or [] if r["kind"] == "body"}
 
@@ -951,8 +1018,10 @@ class Design:
         return hit or (list(self.parts) if len(self.parts) == 1 else [])
 
     def add_part(self, held):
-        first = min(held, key=lambda k: list(self.finals).index(k)) if held else None
-        name = py_name(self.body_names.get(first) or (self.name if len(self.finals) == 1 else None), self.taken, "body")
+        """A new part holding these bodies, named after the first of them that is left at the end, else after its step."""
+        last = sorted((k for k in held if k in self.finals), key=list(self.finals).index)
+        step = self.features[self.now]["name"] if held and not last and self.now else None
+        name = py_name((self.body_names.get(last[0]) if last else None) or step or (self.name if len(self.finals) == 1 else None), self.taken, "body")
         self.parts[name] = set(held)
         return name
 
@@ -965,7 +1034,7 @@ class Design:
         tag = f"# Fusion: {name}\n"
         if op in ("new_body", "new_component"):
             for s in ([tool] if len(tool.solids()) == 1 else [tool]):
-                self.put(self.add_part(set(self.keys(s))), f"{tag}{code})")
+                self.put(self.add_part(self.newborn(s)), f"{tag}{code})")
             return
         if op not in OPS:
             raise Unsupported(f"the operation {op}")
@@ -976,12 +1045,15 @@ class Design:
         if not hit:
             raise Unsupported("it doesn't touch any of its bodies")
         if op == "join" and len(hit) > 1:
-            first, *rest = hit
+            first, *rest = sorted(hit, key=lambda p: not self.parts[p] & set(self.finals))  # the one that is left
             self.put(first, f"{tag}{code})")
-            for p in rest:
-                self.put(first, f"add({p}.part)")
-                raise Unsupported("it joins several bodies into one")
+            for p in rest:  # used up by it
+                self.put(first, f"{tag}add({p}.part)")
+                self.used.add(p)
+                self.parts.pop(p)
             return
+        if len(hit) == 1:  # what a cut splits off is still this part
+            self.parts[hit[0]] |= self.born.get(self.now) or set()
         for p in hit:
             self.put(p, f"{tag}{code}{', mode=' + OPS[op] if OPS[op] else ''})")
 
@@ -1025,6 +1097,91 @@ class Design:
         tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
         far = f"until=Until.LAST, dir={'-' if sign < 0 else ''}{sk['name']}.sketch.faces()[0].normal_at()"
         self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={end}'}", tool, name)
+
+    def axis(self, v, sk):
+        """(code, build123d axis) of what a revolve or pattern turns about; the code's direction may be the opposite one."""
+        from build123d import Axis, Vector
+        r = v.get("resolved")
+        if not r:
+            raise Unsupported("its axis couldn't be read")
+        o, d = Vector(*xyz(r["origin"])), Vector(*xyz(r["direction"])).normalized()
+        want = Axis(o, d)
+        for q in v.get("inputs") or []:  # a line of a sketch
+            for p in picks((q.get("reference") or {}).get("value")) if (q.get("reference") or {}).get("kind") == "picks" else []:
+                e = self.entities.get(p["target"].get("value")) if p["target"]["kind"] == "sketch_entity" else None
+                line = self.sk.get(e["sketch"], {}).get("lines", {}).get(e["id"]) if e else None
+                made = self.kernel._current["ns"].get(line) if line else None
+                if made is not None and self.geometry(e)["kind"] == "line":
+                    import caad
+                    name = self.sk[e["sketch"]]["name"]
+                    got = caad.axis(self.kernel._current["ns"][name], made)
+                    if got.is_coaxial(want, 0.01, TOL) or got.is_coaxial(want.reverse(), 0.01, TOL):
+                        return f"axis({name}, {line})", got
+        for k in "XYZ":
+            got = getattr(Axis, k)
+            if (abs(got.direction.dot(d)) > 1 - 1e-9) and (o - got.direction * o.dot(got.direction)).length < 1e-6:
+                return f"Axis.{k}", got
+        return f"Axis(({', '.join(num(q) for q in o)}), ({', '.join(num(q) for q in d)}))", want
+
+    def minus(self, code):
+        """-code, without doubling a sign."""
+        return "0" if code == "0" else code[1:] if re.fullmatch(r"-[\w.]+", code) else f"-{code}" if re.fullmatch(r"[\w.]+", code) else f"-({code})"
+
+    def revolve(self, v, name):
+        import caad
+        if (v["output"].get("body") or {}).get("kind", "solid") != "solid":
+            raise Unsupported("it makes a surface")
+        sk, profile = self.profile(v["profile"])
+        about, ax = self.axis(v["axis"], sk)
+        same = ax.direction.dot(ax.direction.__class__(*xyz(v["axis"]["resolved"]["direction"]))) > 0
+        span = v["span"]
+        if span["kind"] == "symmetric":
+            half, h = self.amount(span["amount"])
+            if span.get("measure") != "per_side":
+                raise Unsupported(f"its angle is measured {span.get('measure')}")
+            start, a, arc, b = self.minus(half), -h, num(2 * h) if re.fullmatch(r"-?[\d.]+", half) else f"2 * {half}" if half.isidentifier() else f"2 * ({half})", 2 * h
+        elif span["kind"] == "between" and span["end"]["kind"] == "amount" and span["start"]["kind"] in ("at_origin", "amount"):
+            start, a = self.amount(span["start"]["value"], -1) if span["start"]["kind"] == "amount" else ("0", 0.0)
+            end, e = self.amount(span["end"]["value"])
+            arc, b = end, e
+            if abs(a) > 1e-9:
+                b = e - a
+                arc = num(b) if re.fullmatch(r"-?[\d.]+", end) and re.fullmatch(r"-?[\d.]+", start) else f"{end} - ({start})"
+        else:
+            raise Unsupported(f"its extent is {span['kind']}")
+        if abs(b) > 360 - 1e-6 and re.fullmatch(r"-?[\d.]+", arc):  # all the way round: from anywhere
+            start, a, arc, b = "0", 0.0, None, 360
+        elif not same:
+            start, a, arc, b = self.minus(start), -a, self.minus(arc), -b
+        if b < 0:  # turned the other way: the same solid from its other end
+            start, a = (arc if start == "0" else num(a + b) if re.fullmatch(r"-?[\d.]+", start + arc) else f"{start} + {arc}" if not arc.startswith("-") else f"{start} - {self.minus(arc)}"), a + b
+            arc, b = self.minus(arc), -b
+        sketch = eval(profile, {**self.kernel._env(), "regions": caad.regions})
+        if abs(a) > 1e-9:
+            sketch = sketch.rotate(ax, a)
+            profile = f"{profile}.rotate({about}, {start})"
+        from build123d import Solid
+        solids = [Solid.revolve(f, b, ax) for f in sketch.faces()]
+        tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
+        self.boolean(v["output"], f"revolve({profile}, axis={about}{f', revolution_arc={arc}' if arc else ''}", tool, name)
+
+    def combine(self, v, name):
+        op = v["op"]["kind"]
+        if op not in OPS:
+            raise Unsupported(f"the operation {op}")
+        if ((v.get("native_options") or {}).get("f3d:combine_new_component") or {}).get("value", {}).get("value"):
+            raise Unsupported("it makes a new component")
+        target = self.targets(self.resolved(v["target"]))
+        every = [self.targets({r["value"]}) for p in picks(v["tools"]) for r in p.get("resolved") or [] if r["kind"] == "body"]
+        if len(target) != 1 or not every or any(len(t) != 1 or t == target for t in every):
+            raise Unsupported("its bodies couldn't be told apart")
+        tools = list(dict.fromkeys(t[0] for t in every))
+        for t in tools:
+            self.put(target[0], f"# Fusion: {name}\nadd({t}.part{', mode=' + OPS[op] if OPS[op] else ''})")
+            if v.get("tools_after") == "consumed":
+                self.used.add(t)
+                self.parts.pop(t)
+        self.parts[target[0]] |= self.born.get(self.now) or set()  # what a cut splits off is still this part
 
     def shell(self, v, name):
         from build123d import GeomType, Vector, Vertex
@@ -1207,11 +1364,145 @@ class Design:
         for part, code in written:
             self.put(part, code)
 
+    def seeds(self, v):
+        """[(part, the name or names its result has, how it was combined)] of the steps a pattern repeats. A step gets a
+        name for it: `cut1 = extrude(...)`."""
+        out = {}
+        for p in picks(v["seeds"]["features"]):
+            f = p["target"].get("value") if p["target"]["kind"] == "feature_result" else None
+            title = self.features[f]["name"] if f in self.features else "a step"
+            if not self.made.get(f):
+                raise Unsupported(f"{title}, which it repeats, wasn't imported")
+            for part, block, chunk in self.made[f]:
+                chunks = self.blocks[block][1]
+                m = re.search(r"^( *)(?:(\w+) = )?(extrude|revolve|Hole|CounterBoreHole|CounterSinkHole|drilled_hole)\(", chunks[chunk], re.M)
+                if not m:
+                    if "BuildSketch(" in chunks[chunk]:  # where a hole goes, a sketch of its own
+                        continue
+                    raise Unsupported(f"it repeats {title}, which can't be repeated by itself")
+                mode = "Mode.SUBTRACT" if m[3] not in ("extrude", "revolve") else (re.search(r"mode=(Mode\.\w+)", chunks[chunk]) or [None, None])[1]
+                named = m[2]
+                if not named:
+                    named = self.new("cut" if mode == "Mode.SUBTRACT" else "boss")
+                    chunks[chunk] = chunks[chunk][:m.start(3)] + f"{named} = " + chunks[chunk][m.start(3):]
+                out.setdefault((part, mode), []).append(named)
+        return [(part, names[0] if len(names) == 1 else f"[{', '.join(names)}]", mode) for (part, mode), names in out.items()]
+
+    def run_of(self, run, turn=False):
+        """(count, its code, spacing or whole angle, its code, on both sides) of a pattern in one direction."""
+        sides, s = run["sides"], run["spacing"]
+        if run.get("increments") or s["kind"] not in ("pitch", "span"):
+            raise Unsupported("its spacing is uneven")
+        if sides["kind"] not in ("one", "symmetric"):
+            raise Unsupported(f"its copies go {sides['kind']}")
+        both = sides["kind"] == "symmetric"
+        count, n = self.amount(s["value"]["count"])
+        size, d = self.amount(s["value"][s["kind"]])
+        n = round(n)
+        plain = re.fullmatch(r"-?[\d.]+", count) and re.fullmatch(r"-?[\d.]+", size)
+        wrap = lambda c: c if re.fullmatch(r"[\w.]+", c) else f"({c})"  # noqa: E731
+        if turn == (s["kind"] == "span") or n < 2:
+            pass
+        elif turn:  # an angle from each to the next: the whole angle
+            size, d = (num(d * (n - 1)) if plain else f"{wrap(size)} * ({count} - 1)"), d * (n - 1)
+        elif both:  # as far as this on each side: the longer one, for an even count
+            size, d = (num(d / (n // 2)) if plain else f"{wrap(size)} / ({count} // 2)"), d / (n // 2)
+        else:
+            size, d = (num(d / (n - 1)) if plain else f"{wrap(size)} / ({count} - 1)"), d / (n - 1)
+        return n, count, d, size, both
+
+    def way(self, v):
+        """(code, vector) of a pattern's direction."""
+        from build123d import Axis, Vector
+        r = v.get("resolved")
+        if not r:
+            raise Unsupported("its direction couldn't be read")
+        d = Vector(*xyz(r)).normalized()
+        for k in "XYZ":
+            got = getattr(Axis, k).direction
+            if abs(got.dot(d)) > 1 - 1e-9:
+                return ("" if got.dot(d) > 0 else "-") + f"Axis.{k}", d
+        return f"Vector({', '.join(num(q) for q in d)})", d
+
     def pattern(self, v, name):
+        kind, what = v["layout"]["kind"], v["seeds"]["kind"]
+        if kind == "mirror":
+            return self.mirrored(v, name)
+        if kind not in ("linear", "circular") or what not in ("features", "bodies"):
+            raise Unsupported(f"a {kind} pattern of {what}")
+        inst = v.get("instances") or {}
+        skip = []
+        for i in inst.get("value") or []:
+            if i["change"]["kind"] != "skipped":
+                raise Unsupported("some of its copies are placed by hand")
+            skip.append(tuple(i["index"]))
+        layout = v["layout"]["value"]
+        if kind == "circular":
+            about, ax = self.axis(layout["axis"], None)
+            n, count, d, size, both = self.run_of(layout["angular"], turn=True)
+            if ax.direction.dot(ax.direction.__class__(*xyz(layout["axis"]["resolved"]["direction"]))) < 0:
+                d, size = -d, self.minus(size) if abs(abs(d) - 360) > 1e-6 else size
+            args = f"{about}, count={count}" + (f", angle={size}" if abs(abs(d) - 360) > 1e-6 or not re.fullmatch(r"-?[\d.]+", size) else "") + (", both=True" if both else "")
+            skipped = [i[0] for i in skip]
+        else:
+            if (layout.get("seed_only") or {}).get("value"):
+                raise Unsupported("its second direction repeats only the original")
+            runs = []
+            for k in ("first", "second"):
+                r = layout.get(k)
+                if r and self.count_of(r["run"]) > 1:
+                    got = self.run_of(r["run"])
+                    if abs(got[2]) > 1e-9:  # spaced 0 apart: copies in the same place
+                        runs.append((k, *self.way(r["direction"]), *got))
+            if not runs:
+                raise Unsupported("all its copies are in the same place")
+            _, code, d1, n, count, d, size, both = runs[0]
+            args = f"{code}, count={count}, spacing={size}" + (", both=True" if both else "")
+            if len(runs) > 1:
+                _, code2, d2, n2, count2, e, size2, both2 = runs[1]
+                args += f", direction2={code2}, count2={count2}, spacing2={size2}" + (", both2=True" if both2 else "")
+            here = [0] if runs[0][0] == "first" else [1]
+            if any(any(q for k, q in enumerate(i) if k not in here) for i in skip) and len(runs) == 1:
+                skip = [i for i in skip if not any(q for k, q in enumerate(i) if k not in here)]
+            skipped = [i[here[0]] for i in skip] if len(runs) == 1 else skip
+        args += f", skip=[{', '.join(str(i) for i in skipped)}]" if skipped else ""
+        call = f"{kind}_pattern"
+        if what == "features":
+            for part, named, mode in self.seeds(v):
+                self.put(part, f"# Fusion: {name}\n{call}({named}, {args}{f', mode={mode}' if mode else ''})")
+            return None
+        from caad import circular_pattern, linear_pattern
+        hit = self.targets(self.resolved(v["seeds"]["bodies"]))
+        if not hit:
+            raise Unsupported("its body couldn't be told apart")
+        import build123d
+        from build123d import Location
+        env = {**vars(build123d), **self.kernel._env(), "linear_pattern": linear_pattern, "circular_pattern": circular_pattern}
+        shapes, new = self.shapes(), set(self.born.get(self.now) or ())
+        for old in hit:
+            copies = eval(f"{call}(one, {args})", {**env, "one": shapes[old]})
+            left = sorted(new, key=lambda k: int(re.search(r"\d+$", k)[0]) if re.search(r"\d+$", k) else 0)
+            for i, c in enumerate(copies):
+                mine = {k for k in left if k in self.finals and overlap(c, self.finals[k]) > 0.5 * min(c.volume, self.finals[k].volume)} or set(left[:1])
+                left = [k for k in left if k not in mine]
+                part = self.add_part(mine or set(self.keys(c)))
+                self.put(part, f"# Fusion: {name}\nadd({call}({old}.part, {args}, mode=Mode.PRIVATE)[{i}])")
+            same = {k for k in left if k in self.finals and overlap(shapes[old], self.finals[k]) > 0.999 * self.finals[k].volume}
+            if same:  # a second direction that repeats 0 apart
+                self.parts[old] |= same
+                new -= same
+                self.notes.append(f"{name} has {len(same)} more bodies in the same place as {old} in Fusion: left out here")
+        return ["each copy is a part of its own: a change of its count doesn't add or remove parts"]
+
+    def count_of(self, run):
+        c = (run["spacing"].get("value") or {}).get("count")
+        return round(self.amount(c)[1]) if c else 1
+
+    def mirrored(self, v, name):
         from build123d import Plane
         layout = v["layout"]
-        if layout["kind"] != "mirror" or v["seeds"]["kind"] != "bodies":
-            raise Unsupported(f"a {layout['kind']} pattern of {v['seeds']['kind']}")
+        if v["seeds"]["kind"] not in ("bodies", "features"):
+            raise Unsupported(f"a mirror of {v['seeds']['kind']}")
         r = layout["value"]["plane"].get("resolved")
         if not r:
             raise Unsupported("its mirror plane couldn't be read")
@@ -1223,9 +1514,21 @@ class Design:
                 d = p.z_dir.dot(o)
                 code = f"Plane.{base}" + (f".offset({num(d)})" if abs(d) > 1e-9 else "")
         code = code or f"Plane(origin=({', '.join(num(q) for q in o)}), z_dir=({', '.join(num(q) for q in n)}))"
+        if v["seeds"]["kind"] == "features":
+            for part, named, mode in self.seeds(v):
+                self.put(part, f"# Fusion: {name}\nmirror({named}, about={code}{f', mode={mode}' if mode else ''})")
+            return
         hit = self.targets(self.resolved(v["seeds"]["bodies"]))
-        if not v["seeds"].get("join") or len(hit) != 1:
-            raise Unsupported("it makes separate bodies")
+        if not hit or v["seeds"].get("join") and len(hit) != 1:
+            raise Unsupported("its body couldn't be told apart")
+        if not v["seeds"].get("join"):  # a part of its own for each
+            shapes, left = self.shapes(), set(self.born.get(self.now) or ())
+            for old in hit:
+                image = shapes[old].mirror(Plane(origin=o, z_dir=n))
+                mine = {k for k in left if len(hit) == 1 or k in self.finals and overlap(image, self.finals[k]) > 0.5 * min(image.volume, self.finals[k].volume)}
+                left -= mine
+                self.put(self.add_part(mine or set(self.keys(image))), f"# Fusion: {name}\nmirror({old}.part, about={code})")
+            return
         self.put(hit[0], f"# Fusion: {name}\nmirror(about={code})")
         self.run()
         self.parts[hit[0]] |= set(self.keys(self.shapes()[hit[0]]))
@@ -1376,7 +1679,11 @@ class Design:
         elif kind == "shell":
             self.shell(v, f["name"])
         elif kind == "pattern":
-            self.pattern(v, f["name"])
+            return self.pattern(v, f["name"])
+        elif kind == "revolve":
+            self.revolve(v, f["name"])
+        elif kind == "combine":
+            self.combine(v, f["name"])
         elif kind == "split":
             self.split(v, f["name"])
         elif kind == "place":
@@ -1408,6 +1715,7 @@ class Design:
             f = self.features.get(member.get("value"))
             if f is None:
                 continue
+            self.now = f["id"]
             try:
                 if f["id"] in self.sketch_of:
                     if first is None:
@@ -1448,7 +1756,13 @@ class Design:
         shapes, out = self.shapes(), []
         for part, held in self.parts.items():
             shape = shapes.get(part)
-            for k in sorted(held, key=list(self.finals).index)[:1] if shape is not None else []:
+            mine = sorted(held & set(self.finals), key=list(self.finals).index) if shape is not None else []
+            solids = shape.solids() if shape is not None else []
+            pairs = [(k, s) for k in mine for s in solids if same_solid(s, self.finals[k])]
+            if len(solids) > 1 and len({k for k, _ in pairs}) == len(mine):  # bodies of their own in Fusion, one part here
+                out += [(part, s.volume, self.finals[k].volume, True) for k, s in pairs]
+                continue
+            for k in mine[:1]:
                 f = self.finals[k]
                 a, b = shape.bounding_box(), f.bounding_box()
                 same = abs(shape.volume - f.volume) < MATCH * f.volume and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))

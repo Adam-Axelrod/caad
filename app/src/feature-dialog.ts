@@ -158,7 +158,7 @@ export class FeatureDialog {
     const d = this.detail!;
     const fields = d.fields!;
     const hidden = fields.filter((f) => !this.visible(f) && !f.show_if && !f.hide_if);
-    const name = d.tier === "type" ? d.kind[0].toUpperCase() + d.kind.slice(1) : `${d.call}()`;
+    const name = d.tier === "type" ? d.kind[0].toUpperCase() + d.kind.slice(1).replaceAll("_", " ") : `${d.call}()`;
     const title = this.created ? `New ${d.tier === "type" ? d.kind : name}` : name;
     this.el.innerHTML = `
       <div class="head">${icon(featureIcon(d.kind))}<b>${esc(title)}</b><span class="muted">feature ${d.index + 1}</span></div>

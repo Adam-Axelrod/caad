@@ -101,4 +101,59 @@ box -= Pos(20, 22, 0) * Cone(3, 1, 2, align=low)
 export_step(box, path)
 files2, designs2 = fi.convert(kernel, doc2, open(path, "rb").read(), "Box")
 hollow = {"src": files2["box"], "steps": designs2[0].steps, "result": designs2[0].result}
-print(json.dumps({"box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
+
+# A turned hub with a pattern of cuts, a plate that a rib is joined to, and a foot repeated and mirrored as bodies
+from build123d import Axis as A, Plane, Rectangle, revolve as turn
+XZ = {"origin": at(0, 0, 0), "x_axis": at(1, 0, 0), "z_axis": at(0, -1, 0)}
+quad = lambda s, n, x, y, w, h: [of(f"{n}{i}", s, "line", {"start": uv(*q[i]), "end": uv(*q[(i + 1) % 4])}) for q in [[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]] for i in range(4)]
+area = lambda s, *es: named({"target": {"kind": "sketch_region", "value": {"sketch": s, "region": {"outer": [{"entity": e} for e in es], "holes": []}}}})
+sides = lambda n: [f"{n}{i}" for i in range(4)]
+ax = lambda o, d: {"inputs": [], "resolved": {"origin": o, "direction": d}}
+bodies = lambda *b: {"picks": {"kind": "named", "value": [{"target": {"kind": "native"}, "resolved": [{"kind": "body", "value": q}]} for q in b]}}
+steps_of = lambda *f: {"features": named(*({"target": {"kind": "feature_result", "value": q}} for q in f)), "kind": "features"}
+run_ = lambda kind, n, d: {"sides": {"kind": "one"}, "spacing": {"kind": kind, "value": {"count": par(n), kind: par(d)}}}
+new, cut = {"kind": "new_body"}, lambda b: {"kind": "apply", "op": {"kind": "cut"}, "targets": {"kind": "selected", **bodies(b)}}
+f3 = [feature("S1", "sketch", {}),
+      feature("Turn", "revolve", {"profile": area("s1", *sides("a")), "axis": ax(at(0, 0, 0), at(0, 0, 1)), "span": {"kind": "between", "start": at_origin, "end": amount("a360")}, "output": {"body": {"kind": "solid"}, "boolean": new}}),
+      feature("S2", "sketch", {}),
+      feature("Groove", "revolve", {"profile": area("s2", *sides("b")), "axis": ax(at(0, 0, 0), at(0, 0, 1)), "span": {"kind": "symmetric", "amount": par("a60"), "measure": "per_side"}, "output": {"body": {"kind": "solid"}, "boolean": cut("hub")}}),
+      feature("S3", "sketch", {}), extrude("Bolt", area("s3", "k3"), at_origin, amount("n5"), cut("hub")),
+      feature("Bolts", "pattern", {"seeds": steps_of("Bolt"), "layout": {"kind": "circular", "value": {"axis": ax(at(0, 0, 0), at(0, 0, 1)), "angular": run_("span", "n5", "a360")}}}),
+      feature("S4", "sketch", {}), extrude("Plate", area("s4", *sides("d")), at_origin, amount("n5"), new),
+      feature("S5", "sketch", {}), extrude("Rib", area("s5", *sides("e")), at_origin, amount("n10"), new),
+      feature("Join", "combine", {"target": bodies("plate"), "tools": bodies("gone"), "op": {"kind": "join"}, "tools_after": "consumed"}),
+      feature("S6", "sketch", {}), extrude("Foot", area("s6", *sides("g")), at_origin, amount("n5"), new),
+      feature("Feet", "pattern", {"seeds": {"kind": "bodies", "bodies": bodies("foot")}, "layout": {"kind": "linear", "value": {"first": {"direction": {"resolved": at(1, 0, 0)}, "run": run_("pitch", "n3", "n10")}}}}),
+      feature("Other", "pattern", {"seeds": {"kind": "bodies", "bodies": bodies("foot"), "join": False}, "layout": {"kind": "mirror", "value": {"plane": {"resolved": {"origin": at(0, 0, 0), "normal": at(0, 1, 0)}}}}})]
+made = {"Turn": ["hub"], "Plate": ["plate"], "Rib": ["gone"], "Foot": ["foot"], "Feet": ["foot1", "foot2"], "Other": ["foot3"]}
+left, states = [], []  # the bodies after each step, as changes back from the end
+for f in f3:
+    left = [b for b in left if not (f["id"] == "Join" and b == "gone")] + made.get(f["id"], [])
+    states.append((f["id"], list(left)))
+evaluations = []
+for n, (i, had) in enumerate(states[:-1]):
+    later = states[n + 1][1]
+    evaluations.append({"id": f"e{n}", "scope": "f3d:model:product-definition#root", "of": {"kind": "state", "value": {"kind": "after", "value": {"kind": "feature", "value": i}}},
+        "content": {"base": {"kind": "evaluation", "value": f"e{n + 1}"} if n < len(states) - 2 else {"kind": "current", "value": {"kind": "after", "value": {"kind": "feature", "value": states[-1][0]}}},
+                    "delta": {"records": {"bodies": [{"id": b} for b in had if b not in later]}, "removed": [{"kind": "body", "value": b} for b in later if b not in had]}}})
+count = lambda i, v: {**param(i, i, v, str(v), {"value": "S1"}), "kind": {"kind": "quantity", "value": {"length": 1, "angle": 0}}}
+ends = [(n, b) for n, b in (("Hub", "hub"), ("Plate", "plate"), ("Foot", "foot"), ("Foot (1)", "foot1"), ("Foot (2)", "foot2"), ("Foot (3)", "foot3"))]
+planes = {"s1": XZ, "s2": XZ, **{f"s{i}": XY for i in (3, 4, 5, 6)}}
+doc3 = {**doc, "geometry": {"bodies": [{"id": b, "kind": "solid", "name": n} for n, b in ends]}, "design": {
+    "parameters": [count("n5", 5), count("n10", 10), count("n3", 3), deg("a360", 360), deg("a60", 60)],
+    "sketches": [{"id": s, "owner": s.upper(), "plane": {"resolved": p}} for s, p in planes.items()],
+    "sketch_entities": quad("s1", "a", 5, 0, 15, 5) + quad("s2", "b", 19, 2, 1, 1) + [of("k3", "s3", "circle", {"center": uv(12, 0), "radius": 1})]
+        + quad("s4", "d", 30, 0, 40, 30) + quad("s5", "e", 45, -10, 5, 20) + quad("s6", "g", 30, 50, 4, 4),
+    "sketch_constraints": [], "features": f3, "evaluations": evaluations,
+    "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f3]}}]}}
+ring = Cylinder(20, 5, align=low) - Cylinder(5, 5, align=low)
+ring -= turn((Plane.XZ * Pos(19.5, 2.5) * Rectangle(1, 1)).rotate(A.Z, -60), A.Z, 120)
+for i in range(5):
+    ring -= (Pos(12, 0, 0) * Cylinder(1, 5, align=low)).rotate(A.Z, 72 * i)
+foot = Pos(30, 50, 0) * Box(4, 4, 5, align=corner)
+from build123d import Compound
+export_step(Compound(children=[ring.solid(), (Pos(30, 0, 0) * Box(40, 30, 5, align=corner) + Pos(45, -10, 0) * Box(5, 20, 10, align=corner)).solid(), foot.solid(),
+                               (Pos(10, 0, 0) * foot).solid(), (Pos(20, 0, 0) * foot).solid(), foot.mirror(Plane.XZ).solid()]), path)
+files3, designs3 = fi.convert(kernel, doc3, open(path, "rb").read(), "Hub")
+hub = {"src": files3["hub"], "steps": designs3[0].steps, "result": designs3[0].result}
+print(json.dumps({"hub": hub, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))

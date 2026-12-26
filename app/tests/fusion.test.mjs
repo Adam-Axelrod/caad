@@ -35,5 +35,16 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.match(box.src, /points\(sk\d, reverse=True\)/, "drilled from below: the other way");
   assert.deepEqual(box.steps.map((s) => s[1]).join(), "ok,ok,ok,ok,ok,ok,ok,partly", out.report);
   assert.equal(box.result[0][3], true, JSON.stringify(box.result));
+  const hub = out.hub;
+  assert.match(hub.src, /revolve\(sk1\.sketch, axis=Axis\.Z\)/, "all the way round");
+  assert.match(hub.src, /revolve\(sk2\.sketch\.rotate\(Axis\.Z, -60\), axis=Axis\.Z, revolution_arc=120, mode=Mode\.SUBTRACT\)/, "symmetric: from half before");
+  assert.match(hub.src, /cut1 = extrude\(/, "the step a pattern repeats has a name");
+  assert.match(hub.src, /circular_pattern\(cut1, Axis\.Z, count=5, mode=Mode\.SUBTRACT\)/);
+  assert.match(hub.src, /with BuildPart\(mode=Mode\.PRIVATE\) as rib:/, "a body that is used up, named after its step");
+  assert.match(hub.src, /with plate:\n(.*\n)*? *add\(rib\.part\)/);
+  assert.match(hub.src, /add\(linear_pattern\(foot\.part, Axis\.X, count=3, spacing=10, mode=Mode\.PRIVATE\)\[1\]\)/, "each copy of a body is a part");
+  assert.match(hub.src, /mirror\(foot\.part, about=Plane\.XZ\)/);
+  assert.deepEqual(hub.steps.filter((s) => s[1] !== "ok").map((s) => s[0]), ["Feet"], JSON.stringify(hub.steps));
+  assert.deepEqual(hub.result.map((r) => r[3]), [true, true, true, true, true, true], JSON.stringify(hub.result));
   assert.equal(Math.round(out.wider[0]), 60, "changing the parameter changes the part");
 });

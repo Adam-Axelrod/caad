@@ -77,6 +77,8 @@ knob_fastened = fastened(lid, knob)
 
 ### Names
 
+**A part another one uses up** (added 2026-12-26, for Fusion's *Combine*) is made with `with BuildPart(mode=Mode.PRIVATE) as rib:`. It is a part like any other until the first feature outside its blocks that uses it (`with plate: add(rib.part)`); from there on it isn't shown, exported or listed. With the timeline rolled back to before that feature it is there again. Without `Mode.PRIVATE` a used part stays, as Fusion's *Keep tools*.
+
 **A part's name is its block's name**: `with BuildPart() as lid:` is the part `lid`. It is the one name used everywhere: the timeline, the parts list, the Files tree, mates, exports and imports in other designs (goal 9). Nothing else stores a name.
 
 - **New parts are named when they are made.** *New part* in the Extrude or Revolve dialog has a name field, prefilled with the lowest free `partN`. Typing "Lid hinge" gives `lid_hinge`: names are Python names, so spaces become `_` and invalid characters are refused while you type.

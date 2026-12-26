@@ -283,3 +283,37 @@ step("the timeline's bar drags back and forth: the part as it was at each point"
   await page.waitForFunction((v) => window.caad.state.upto === null && Math.abs(window.caad.state.result.summary?.volume - v) < 0.01, { timeout: 10_000 }, full);
   check((await code()) === src && near(c0.dir, (await cam()).dir, 1e-6), "dragged to the end: the whole part, the code and the view unchanged");
 });
+
+step("a pattern: its row, its dialog, and a part another used up", async () => {
+  await open("hub", `from build123d import *
+from caad import circular_pattern
+
+with BuildPart() as hub:
+    Cylinder(30, 5)
+    with BuildSketch(Plane.XY.offset(2.5), mode=Mode.PRIVATE) as sk1:
+        with Locations((22, 0)):
+            Circle(2)
+    cut1 = extrude(sk1.sketch, amount=-5, mode=Mode.SUBTRACT)
+    circular_pattern(cut1, Axis.Z, count=6, mode=Mode.SUBTRACT)
+
+with BuildPart(mode=Mode.PRIVATE) as rib:
+    Box(4, 80, 5)
+
+with hub:
+    add(rib.part)
+`);
+  const rows = await page.$$eval("#timeline li[data-index] .label", (ls) => ls.map((l) => l.textContent));
+  check(rows.some((r) => r.includes("Repeat cut1 × 6 around Z")) && rows.some((r) => r.includes("Join rib")), "the rows say what they do", rows);
+  const parts = () => page.evaluate(() => window.caad.viewer.partNames.join());
+  check(await parts() === "hub", "the rib is part of the hub", await parts());
+  const before = await volume(), g = await gen();
+  await (await page.$('#timeline li[data-index="3"]')).click({ count: 2 });
+  await page.waitForSelector('#feature-panel [data-field="count"] input', { timeout: 30_000 });
+  check((await page.$eval("#feature-panel .head b", (b) => b.textContent)).startsWith("Circular pattern"), "its title");
+  await app.shot("direct-7-pattern.png");
+  await page.$eval('#feature-panel [data-field="count"] input', (i) => { i.value = "3"; i.dispatchEvent(new Event("input", { bubbles: true })); });
+  await ok();
+  await page.waitForFunction((x) => window.caad.state.result.gen > x && window.caad.state.result.ok && !window.caad.kernel.buildInflight, { timeout: 30_000 }, g);
+  check((await code()).includes("circular_pattern(cut1, Axis.Z, count=3, mode=Mode.SUBTRACT)"), "the count is written", await code());
+  check(Math.abs(await volume() - before - 3 * Math.PI * 20) < 0.5, "three holes fewer", [before, await volume()]);
+});

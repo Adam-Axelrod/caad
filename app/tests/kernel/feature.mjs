@@ -493,6 +493,55 @@ with BuildPart() as p:
     check(patch(src, 2, { locations: "*points(sk1)" }).includes("*points(sk1)):"), "or all of them");
   });
 
+  const HUB = `from build123d import *
+from caad import circular_pattern, linear_pattern
+
+bolts = 6
+
+with BuildPart() as hub:
+    Cylinder(30, 5)
+    with BuildSketch(Plane.XY.offset(2.5), mode=Mode.PRIVATE) as sk1:
+        with Locations((22, 0)):
+            Circle(2)
+    cut1 = extrude(sk1.sketch, amount=-5, mode=Mode.SUBTRACT)
+    circular_pattern(cut1, Axis.Z, count=bolts, mode=Mode.SUBTRACT)
+    with Locations((0, 0, 2.5)):
+        hole1 = Hole(radius=1)
+    linear_pattern(hole1, Axis.X, count=3, spacing=5, direction2=Axis.Y, count2=2, spacing2=4, both=True, skip=[(1, 1)], mode=Mode.SUBTRACT)
+`;
+  const disc = Math.PI * 30 * 30 * 5, bolt = Math.PI * 4 * 5, small = Math.PI * 5;
+  test("patterns: a step with a name, repeated", () => {
+    check(Math.abs(vol(HUB) - (disc - 6 * bolt - 5 * small)) < 1e-2, "six bolts, a grid without one corner", vol(HUB));
+    const f = call("run", HUB, "p.py").timeline.features;
+    check(f[2].name === "cut1" && f[2].kind === "extrude" && f[2].tier === "type" && f[4].kind === "hole" && f[4].name === "hole1", "named steps keep their dialogs", f);
+    check(f[3].label === "Repeat cut1 × bolts around Z" && f[3].refs.includes("cut1") && f[5].label === "Repeat hole1 × 3 × 2", "labels", f.map((x) => x.label));
+    check(field(call("read_feature", HUB, 3), "count").expr === "bolts", "the count's formula");
+    const four = patch(HUB, 3, { count: "4" }), thin = patch(HUB, 2, { amount: "-2" });
+    check(Math.abs(vol(four) - (disc - 4 * bolt - 5 * small)) < 1e-2, "another count");
+    check(thin.includes("cut1 = extrude(sk1.sketch, amount=-2, mode=Mode.SUBTRACT)") && Math.abs(vol(thin) - (disc - 6 * bolt * 0.4 - 5 * small)) < 1e-2, "the copies follow the step");
+    const turned = patch(HUB, 3, { angle: "90", count: "3", both: "True" });
+    check(Math.abs(vol(turned) - (disc - 3 * bolt - 5 * small)) < 1e-2, "part of a circle, both ways", turned);
+    const none = call("run", HUB.replace("count=bolts", "count=2.5"), "p.py");
+    check(!none.ok && /whole number/.test(none.error.message), "a count that isn't one is an error", none.error);
+  });
+
+  test("a part another uses up", () => {
+    const src = HUB + `
+with BuildPart(mode=Mode.PRIVATE) as rib:
+    with Locations((0, 0, 5)):
+        Box(4, 4, 5)
+
+with hub:
+    add(rib.part)
+`;
+    const names = (r) => (r.mesh.parts ?? []).map((p) => p.name).join();
+    const r = call("run", src, "p.py");
+    check(r.ok && names(r) === "hub" && !r.timeline.parts.find((p) => p.name === "rib").solid, "gone when it is used", r.timeline.parts);
+    check(r.timeline.features.at(-1).label === "Join rib", "the label", r.timeline.features.at(-1));
+    check(names(call("run", src, "p.py", 6)) === "hub,rib", "there before that");
+    check(names(call("run", src.replace("mode=Mode.PRIVATE) as rib", ") as rib"), "p.py")) === "hub,rib", "a part that isn't private stays");
+  });
+
   test("a drilled hole: a pointed bottom; a hole's type changes to it and back", () => {
     const src = "from build123d import *\n\nwith BuildPart() as box:\n    Box(40, 30, 20)\n    with Locations((0, 0, 10)):\n        Hole(radius=2, depth=5)\n";
     const flat = Math.PI * 4 * 5, tip = (Math.PI * 4 * (2 / Math.tan((59 * Math.PI) / 180))) / 3;

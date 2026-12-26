@@ -85,6 +85,12 @@ ${chamfer}`;
     check(s.selectors[0].expr === "facing(cup, Axis.Z).sort_by(Axis.Z)[0]" && !s.selectors[0].fragile && resolves(s), "not by its number among all levels", s.selectors);
   });
 
+  test("a flat face isn't found by where its middle is across its normal", () => {
+    const plate = "from build123d import *\n\nwith BuildPart() as plate:\n    Box(40, 30, 10)\n    with Locations((0, -10, 5)):\n        Box(4, 4, 4, align=(Align.CENTER, Align.CENTER, Align.MIN))\n";
+    const s = pick2(plate, `fs=${S}.faces(); [i for i,f in enumerate(fs) if abs(f.center().Z - 5) < 1e-6 and f.area > 500]`);
+    check(s.selectors[0].expr === "facing(plate, Axis.Z).sort_by(Axis.Z)[0]" && resolves(s), "the lowest that looks up, not the one furthest along Y", s.selectors);
+  });
+
   test("edges_of: corners, a rim seen from its side, a curve without edges", () => {
     call("run", plate(2, 3), "plate.py");
     const n = (code) => js(py.runPython(`from caad import edges_of

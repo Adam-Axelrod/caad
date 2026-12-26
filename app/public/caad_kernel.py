@@ -45,6 +45,20 @@ def _is_buildpart(item):
     return _call_name(item.context_expr) == "BuildPart"
 
 
+def _tools(tree):
+    """The parts that others use up (docs/08): made with `with BuildPart(mode=Mode.PRIVATE) as rib:`, each with the
+    first feature outside its own blocks that uses it, from where on it is no part of the design any more."""
+    own = {name for b, name, new in _part_blocks(tree) if new and name and any(
+        k.arg == "mode" and isinstance(k.value, ast.Attribute) and k.value.attr == "PRIVATE"
+        for i in b.items if _is_buildpart(i) for k in i.context_expr.keywords)}
+    out = {}
+    for i, (s, _, part) in enumerate(_feature_nodes(tree)) if own else ():
+        for n in ast.walk(s):
+            if isinstance(n, ast.Name) and n.id in own and n.id != part:
+                out.setdefault(n.id, i)
+    return out
+
+
 def _find_part_block(tree):
     """The file's first part block and its part's name."""
     blocks = _part_blocks(tree)
@@ -165,6 +179,7 @@ def analyze(src, filename="part.py"):
     parts = [{"name": name, "line": block.lineno} for block, name, new in blocks if new]
     feats, names, pendings, planes, solid = [], set(), {}, set(), set()
     part_names = [p["name"] for p in parts]
+    tools = _tools(tree)
     plane_on = {}  # plane features made from a part's face: that part
     for i, (s, block, part) in enumerate(_feature_nodes(tree)):
         pending = pendings.setdefault(part, [])  # pending sketches belong to their part's builder
@@ -200,7 +215,9 @@ def analyze(src, filename="part.py"):
             solid.add(part)
         feats.append(f)
     for p in parts:  # a part is listed once a feature can make a solid: not while it has only `pass`, sketches or planes
-        p["solid"] = p["name"] in solid
+        p["solid"] = p["name"] in solid and p["name"] not in tools
+        if p["name"] in tools:
+            p["used"] = tools[p["name"]]
     return {"part": parts[0]["name"], "parts": parts, "block_line": blocks[0][0].lineno, "features": feats}
 
 
@@ -212,6 +229,8 @@ def _choices(*pairs):
 
 _MODES = _choices((None, "Add"), ("Mode.SUBTRACT", "Remove"), ("Mode.INTERSECT", "Intersect"))
 _ALL_MODES = _MODES + _choices(("Mode.REPLACE", "Replace"), ("Mode.PRIVATE", "Private"))
+
+_AXES = _choices(("Axis.X", "X"), ("Axis.Y", "Y"), ("Axis.Z", "Z"))
 
 # The part an extrude or revolve builds (docs/08): one of the design's parts, or a new one named in "new_part".
 # Not call arguments: changing them moves the statement into another part's block (_change_part).
@@ -371,6 +390,32 @@ FEATURE_TYPES = {
                               f" r = {_num(a.get('radius'))}" + (f", depth {_num(a['depth'])}" if a.get("depth") else "")
                               + (f" at {a['at'][len('*points('):-1]}" if (a.get("at") or "").startswith("*points(") else ""),
     },
+    "linear_pattern": {  # caad's, like circular_pattern (docs/13)
+        "fields": [
+            {"name": "objects", "label": "Repeat", "type": "expr"},
+            {"name": "direction", "label": "Direction", "type": "choice", "options": _AXES},
+            {"name": "count", "label": "Count", "type": "number"},
+            {"name": "spacing", "label": "Spacing", "type": "number"},
+            {"name": "both", "label": "On both sides", "type": "bool"},
+            {"name": "direction2", "label": "Second direction", "type": "choice", "options": _choices((None, "None")) + _AXES},
+            {"name": "count2", "label": "Second count", "type": "number"},
+            {"name": "spacing2", "label": "Second spacing", "type": "number"},
+            {"name": "both2", "label": "Second on both sides", "type": "bool"},
+            _RESULT,
+        ],
+        "label": lambda a, p: f"Repeat {a.get('objects')} × {a.get('count')}" + (f" × {a.get('count2') or 1}" if a.get("direction2") else ""),
+    },
+    "circular_pattern": {
+        "fields": [
+            {"name": "objects", "label": "Repeat", "type": "expr"},
+            {"name": "axis", "label": "Around", "type": "choice", "options": _AXES},
+            {"name": "count", "label": "Count", "type": "number"},
+            {"name": "angle", "label": "Angle", "type": "number"},
+            {"name": "both", "label": "On both sides", "type": "bool"},
+            _RESULT,
+        ],
+        "label": lambda a, p: f"Repeat {a.get('objects')} × {a.get('count')} around {_axis_label(a.get('axis')) or (a.get('axis') or '').removeprefix('Axis.')}".replace("around about", "around"),
+    },
     "shell": {  # caad's (docs/13)
         "fields": [
             {"name": "openings", "label": "Open faces", "type": "faces"},
@@ -410,7 +455,7 @@ def _signature(name):
     """Signature of a build123d function, or of a class's constructor; None if it isn't one. caad's mate and place
     helpers too (docs/08)."""
     import build123d
-    if name in _MATES or name in ("place", "shell", "drilled_hole"):
+    if name in _MATES or name in ("place", "shell", "drilled_hole", "linear_pattern", "circular_pattern"):
         import caad
         return inspect.signature(getattr(caad, name))
     obj = getattr(build123d, name, None)
@@ -444,6 +489,17 @@ def _bind(call, sig):
 _HOLES = ("Hole", "CounterBoreHole", "CounterSinkHole", "drilled_hole")
 
 
+def _kept_name(stmt):
+    """cut1 for `cut1 = extrude(...)`: a feature whose result has a name, for a pattern or mirror to repeat. Else None."""
+    if isinstance(stmt, ast.With) and len(stmt.body) == 1:  # with Locations(...): hole1 = Hole(...)
+        stmt = stmt.body[0]
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) \
+            and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name) \
+            and (stmt.value.func.id in FEATURE_TYPES or stmt.value.func.id in _HOLES):
+        return stmt.targets[0].id
+    return None
+
+
 def _located_parts(stmt):
     """(Locations call, inner call) of a `with Locations(...): <one build123d call>` statement, else None: a feature
     placed at positions, edited in a dialog with its positions as the "At" field (holes, and any call: #35)."""
@@ -452,7 +508,7 @@ def _located_parts(stmt):
     loc, inner = stmt.items[0].context_expr, stmt.body[0]
     if not (isinstance(loc, ast.Call) and isinstance(loc.func, ast.Name) and loc.func.id == "Locations" and loc.args and not loc.keywords):
         return None
-    if isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call) and isinstance(inner.value.func, ast.Name) \
+    if (isinstance(inner, ast.Expr) or _kept_name(inner)) and isinstance(inner.value, ast.Call) and isinstance(inner.value.func, ast.Name) \
             and _signature(inner.value.func.id) is not None:
         return loc, inner.value
     return None
@@ -482,6 +538,8 @@ def _call_of(stmt):
     if located:
         call = located[1]
     elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
+        call = stmt.value
+    elif _kept_name(stmt):
         call = stmt.value
     elif _mate_call(stmt) is not None:  # a named mate: `lid_hinge = revolute(...)`
         call = stmt.value
@@ -529,9 +587,16 @@ def _feature_info(stmt, src, planes=()):
     call, sig, args = found
     ftype = FEATURE_TYPES.get("hole" if hole else call.func.id)
     if not ftype:
+        other = re.fullmatch(r"(\w+)\.part", ast.get_source_segment(src, call.args[0])) if call.func.id in ("add", "insert") and call.args else None
+        if other:  # another part's body, put into this one
+            mode = next((k.value.attr for k in call.keywords if k.arg == "mode" and isinstance(k.value, ast.Attribute)), "ADD")
+            verb = {"ADD": "Join", "SUBTRACT": "Cut with", "INTERSECT": "Intersect with"}.get(mode)
+            return {"tier": "call", **({"label": lambda pending: f"{verb} {other[1]}"} if verb else {})}
         return {"tier": "call"}
     exprs = {n: _plain_expr(ast.get_source_segment(src, v[0])) for n, v in args.items()}
     info = {"tier": "type", "label": lambda pending: ftype["label"](exprs, pending)}
+    if _kept_name(stmt):
+        info.update(name=_kept_name(stmt), kind=call.func.id)
     if hole:
         exprs["kind"] = call.func.id
         t = _Text(src)
@@ -735,7 +800,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "color", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
+    for name in ("axis", "circular_pattern", "color", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -813,7 +878,7 @@ def _evaluate(expr, env):
         import caad
         # caad's helpers, which writing the feature imports when it uses them (_ensure_caad_imports): a new
         # extrude of selected regions shows its value before the file imports regions()
-        env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
+        env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell")}, **env}
         return {"value": _describe_value(eval(expr, env)), "error": None}
     except Exception as e:  # noqa: BLE001 - shown in the dialog
         return {"value": None, "error": f"{type(e).__name__}: {e}"}
@@ -910,7 +975,7 @@ def feature_grips(kind, exprs):
     import caad
     from build123d import Vector
     env = globals().get("_edit_env") or _env()
-    env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
+    env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell")}, **env}
     exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
     val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
     xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
@@ -3713,12 +3778,12 @@ def _truncate(src, filename, upto):
     return tree
 
 
-def _built_parts(ns, info):
+def _built_parts(ns, info, last):
     """The parts the run built, in the file's order: [(name, shape)]. A part whose block didn't run yet (rolled
-    back to before it) or that is still empty is left out; a file without a named part block shows its last Part."""
+    back to before it) or that is still empty is left out, and so is one that a feature up to `last` used up; a file without a named part block shows its last Part."""
     out = []
     for p in info.get("parts") or []:
-        builder = ns.get(p["name"]) if p["name"] else None
+        builder = ns.get(p["name"]) if p["name"] and p.get("used", last + 1) > last else None
         shape = builder.part if isinstance(builder, BuildPart) else None
         if shape is not None and not shape.is_null:
             out.append((p["name"], shape))
@@ -3823,7 +3888,7 @@ def run(src, filename="part.py", upto=None, editing=None):
         if f is not None:
             f["sketch"] = {"dof": s["dof"], "message": s["message"]}
 
-    parts = _built_parts(ns, info)  # on error: each part as it was before the failing feature
+    parts = _built_parts(ns, info, last if not error or error["feature"] is None else error["feature"] - 1)  # on error: each part as it was before the failing feature
     shape = _combined(parts)
     for f in feats:
         if f["index"] > last:
@@ -4664,14 +4729,20 @@ def select(kind, indices, one=False):
         # large part. Fragile ones are only shown when no robust one works.
         # One place along an axis is surest, then the sketch curves that made an edge; two steps, or the longest or
         # largest, can mean something else when sizes change.
+        # A flat face is found by where it is along its own normal; along another axis, its middle moves with its shape
+        # and another face's can pass it.
+        flat = kind == "face" and all(t.geom_type == GeomType.PLANE for t in targets)
+        across = {a for a in "XYZ" if flat and not all(abs(t.normal_at().dot(getattr(Axis, a).direction)) > 1 - 1e-6 for t in targets)}
+
         def rank(c):
             expr, fragile = c
-            return 3 if fragile else 1 if expr.startswith("edges_of(") else 2 if "SortBy." in expr or expr.count("[") > 1 else 0
+            by = re.search(r"\.(?:sort|group)_by\(Axis\.([XYZ])\)\[-?\d+\]$", expr)
+            return 3 if fragile else 1 if expr.startswith(("edges_of(", "facing(")) else 2 if "SortBy." in expr or expr.count("[") > 1 or by and by[1] in across else 0
 
         candidates = list(dict.fromkeys(_candidates(kind, targets, objs, base)))
         if kind == "edge" and not one and not any(rank(c) == 0 for c in candidates):
             candidates += [(expr, False) for expr in _sketch_edges(targets, objs, base)]
-        if kind == "face" and all(c[1] for c in candidates):  # among those that look the same way: a pocket's floor
+        if flat and not any(rank(c) == 0 for c in candidates):  # among those that look the same way: a pocket's floor
             candidates += _facing(targets, objs, base)
         candidates.sort(key=lambda c: (c[1] if one else rank(c), len(c[0])))
         for expr, fragile in candidates:
@@ -4888,7 +4959,7 @@ def api_help(name):
     import inspect
     import build123d
     name = name.strip().removeprefix("build123d.")
-    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole", "facing"):  # CAAD's own (build123d has Axis, not axis)
+    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole", "facing", "linear_pattern", "circular_pattern"):  # CAAD's own (build123d has Axis, not axis)
         return _caad_help(name)
     obj = build123d
     try:
