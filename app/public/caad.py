@@ -25,7 +25,7 @@ import math
 import sys
 import warnings
 
-__all__ = ["Constrained", "assembly", "axis", "color", "drilled_hole", "edges_of", "fastened", "flip", "onto", "place", "placements", "planar",
+__all__ = ["Constrained", "assembly", "axis", "color", "drilled_hole", "edges_of", "facing", "fastened", "flip", "onto", "place", "placements", "planar",
            "plane_on", "plane_through", "points", "regions", "revolute", "shell", "slider", "step_body"]
 
 TOLERANCE = 1e-3  # stored geometry is rounded to 0.001 mm
@@ -677,11 +677,12 @@ class Constrained:
                 e.r = p["radius"]
 
 
-def points(sketch, reverse=False, far=None):
+def points(sketch, *only, reverse=False, far=None):
     """Where the points drawn in a constrained sketch (with c.point) are, as locations turned like the sketch:
     `with Locations(*points(sk1)): Hole(radius=2.5)` makes a hole at each point. A hole starts at its location and
     drills against the sketch plane's normal: into the face the sketch is on.
 
+    only: some of the points, for holes of several kinds in one sketch: `points(sk1, point1, point3)`.
     reverse: drill the other way (along the normal) — for a sketch on a plane under the part, or between two extrudes.
     far: the part (its builder, e.g. `far=plate`): start each hole where its line leaves the part on the far side and
          drill back toward the sketch, so a counterbore or countersink is on that face."""
@@ -692,6 +693,10 @@ def points(sketch, reverse=False, far=None):
     placed = [e for e in c._entities if isinstance(e, Point) and e.placed]
     if not placed:
         raise ValueError("The sketch has no points to use: draw them with c.point(x, y) (the point tool).")
+    if only:
+        if any(not any(p is q for q in placed) for p in only):
+            raise ValueError("points() takes points drawn in that sketch with c.point(x, y).")
+        placed = list(only)
     locations = [pl * Location((p.x, p.y)) for pl in sketch.output_placements for p in placed]
     if reverse:  # turned over: the hole's -Z (its drilling direction) flips
         locations = [loc * Location((0, 0, 0), (180, 0, 0)) for loc in locations]
@@ -809,6 +814,15 @@ def drilled_hole(radius, depth=None, tip_angle=118):
     down = lambda z: Plane((0, 0, -z), z_dir=(0, 0, -1))  # noqa: E731
     tip = Solid.make_cone(radius, 0, radius / math.tan(math.radians(tip_angle / 2)), down(depth))
     return insert(Solid.make_cylinder(radius, depth, down(0)).fuse(tip), mode=Mode.SUBTRACT)
+
+
+def facing(part, direction):
+    """The flat faces of a part that look one way: `facing(box, Axis.Z).sort_by(Axis.Z)[0]` is the lowest face that
+    looks up, the floor inside a hollow box; `-Axis.Z` for those that look down. A pocket's floor is found this way
+    whatever else is above or below it."""
+    from build123d import GeomType, Vector
+    d = Vector(getattr(direction, "direction", direction)).normalized()
+    return part.faces().filter_by(lambda f: f.geom_type == GeomType.PLANE and f.normal_at().dot(d) > 1 - 1e-6)
 
 
 def edges_of(part, sketch, *curves):

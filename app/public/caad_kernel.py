@@ -735,7 +735,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "color", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
+    for name in ("axis", "color", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -813,7 +813,7 @@ def _evaluate(expr, env):
         import caad
         # caad's helpers, which writing the feature imports when it uses them (_ensure_caad_imports): a new
         # extrude of selected regions shows its value before the file imports regions()
-        env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
+        env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
         return {"value": _describe_value(eval(expr, env)), "error": None}
     except Exception as e:  # noqa: BLE001 - shown in the dialog
         return {"value": None, "error": f"{type(e).__name__}: {e}"}
@@ -859,7 +859,7 @@ def read_feature(src, index):
         if f["name"] == "locations" and located:
             t = _Text(src)
             at = _hole_points(located[0])
-            f.update(expr=f"*points({at['sketch']})" if at else src[t.start(located[0].args[0]):t.end(located[0].args[-1])], value=None, error=None,
+            f.update(expr=_points_call(at["sketch"], False, None, at["only"]) if at else src[t.start(located[0].args[0]):t.end(located[0].args[-1])], value=None, error=None,
                      options=[{"expr": f"*points({g['name']})", "label": f"{g['name']} ({g['points']} point{'' if g['points'] == 1 else 's'})"}
                               for g in feats[:index] if g["kind"] == "sketch" and g["name"] and g.get("points")])
             continue
@@ -910,7 +910,7 @@ def feature_grips(kind, exprs):
     import caad
     from build123d import Vector
     env = globals().get("_edit_env") or _env()
-    env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
+    env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "facing", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
     exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
     val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
     xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
@@ -1033,12 +1033,12 @@ def _is_default(expr, default):
 
 
 def _hole_points(loc):
-    """{"sketch", "reverse", "far"} of a hole at `Locations(*points(sk, reverse=…, far=…))`, else None."""
+    """{"sketch", "only", "reverse", "far"} of a hole at `Locations(*points(sk, point1, reverse=…, far=…))`, else None."""
     if len(loc.args) != 1 or not isinstance(loc.args[0], ast.Starred):
         return None
     call = loc.args[0].value
     if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "points"
-            and len(call.args) == 1):
+            and call.args and all(isinstance(a, ast.Name) for a in call.args[1:])):
         return None
     sketch = call.args[0]
     sketch = sketch.args[1] if _onto_calls(sketch) == [sketch] else sketch  # points(onto(lid, sk1, …))
@@ -1046,12 +1046,12 @@ def _hole_points(loc):
         return None
     kw = {k.arg: k.value for k in call.keywords}
     reverse = kw.get("reverse")
-    return {"sketch": sketch.id, "reverse": isinstance(reverse, ast.Constant) and reverse.value is True,
+    return {"sketch": sketch.id, "only": [a.id for a in call.args[1:]], "reverse": isinstance(reverse, ast.Constant) and reverse.value is True,
             "far": ast.unparse(kw["far"]) if "far" in kw else None}
 
 
-def _points_call(sketch, reverse, far):
-    return f"*points({sketch}" + (", reverse=True" if reverse else "") + (f", far={far}" if far else "") + ")"
+def _points_call(sketch, reverse, far, only=()):
+    return f"*points({', '.join([sketch, *only])}" + (", reverse=True" if reverse else "") + (f", far={far}" if far else "") + ")"
 
 
 def _patch_locations(src, loc, expr):
@@ -1064,7 +1064,7 @@ def _patch_locations(src, loc, expr):
     if at and new is not None and len(new.args) == 1 and isinstance(new.args[0], ast.Starred):  # another sketch: keep the flags
         target = _hole_points(ast.parse(f"Locations({expr})", mode="eval").body)
         if target:
-            return src[:span[0]] + _points_call(target["sketch"], at["reverse"], at["far"]) + src[span[1]:]
+            return src[:span[0]] + _points_call(target["sketch"], at["reverse"], at["far"], target["only"]) + src[span[1]:]
     try:
         ast.parse(f"f({expr})", mode="eval")
     except SyntaxError as e:
@@ -1085,7 +1085,7 @@ def _patch_hole(src, stmt, name, expr):
         at[name] = bool(expr and expr != "False")
         if name == "far":
             at["far"] = _part_of(src, stmt.lineno) if at["far"] else None
-        return src[:span[0]] + _points_call(at["sketch"], at["reverse"], at["far"]) + src[span[1]:]
+        return src[:span[0]] + _points_call(at["sketch"], at["reverse"], at["far"], at["only"]) + src[span[1]:]
     if not expr:
         raise ValueError(f"The hole's {'position' if name == 'locations' else 'type'} is required.")
     if name == "locations":
@@ -1714,7 +1714,7 @@ def insert_feature(src, after, kind, params):
             raise ValueError("A hole needs a position (locations).")
         target = _hole_points(ast.parse(f"Locations({at})", mode="eval").body)
         if target and _drills_away(src, after, target["sketch"]):
-            at = _points_call(target["sketch"], True, None)
+            at = _points_call(target["sketch"], True, None, target["only"])
         lines = [f"with Locations({at}):", "    " + _create(cls, params)[0]]
         for helper in ["points"] * ("points(" in at) + [cls] * (cls == "drilled_hole"):
             src = _ensure_import(src, "caad", helper)
@@ -4477,7 +4477,7 @@ def _env():
     import build123d
     cur = globals().get("_current") or {}
     import caad
-    return {**vars(build123d), "edges_of": caad.edges_of, **cur.get("ns", {})}  # edges_of: selectors use it, see _sketch_edges
+    return {**vars(build123d), "edges_of": caad.edges_of, "facing": caad.facing, **cur.get("ns", {})}  # which selectors use
 
 
 def _base_name(part=None, shape=None):
@@ -4575,6 +4575,25 @@ def _candidates(kind, targets, objs, base):
     return out
 
 
+def _facing(targets, objs, base):
+    """Selectors of flat faces as the first or last of those that look their way: `facing(box, Axis.Z).sort_by(Axis.Z)[0]`."""
+    import caad
+    out = []
+    for ax in ("X", "Y", "Z"):
+        axis = getattr(Axis, ax)
+        for sign, d in (("", axis.direction), ("-", -axis.direction)):
+            if all(t.geom_type == GeomType.PLANE and t.normal_at().dot(d) > 1 - 1e-6 for t in targets):
+                same = caad.facing(objs, d)
+                expr = f"facing({base}, {sign}Axis.{ax})"
+                if len(same) == len(targets):
+                    out.append((expr if len(targets) > 1 else f"{expr}[0]", False))
+                groups = same.group_by(axis)
+                for i in (0, -1):
+                    if _same_set(groups[i], targets):
+                        out.append((f"{expr}.sort_by(Axis.{ax})[{i}]" if len(targets) == 1 else f"{expr}.group_by(Axis.{ax})[{i}]", False))
+    return out
+
+
 def _sketch_edges(targets, objs, base):
     """Selectors of edges by the sketch curves that made them, `edges_of(plate, sk1, circle1)`, also the highest or
     lowest of those: for edges all made by one sketch, the earliest first."""
@@ -4652,6 +4671,8 @@ def select(kind, indices, one=False):
         candidates = list(dict.fromkeys(_candidates(kind, targets, objs, base)))
         if kind == "edge" and not one and not any(rank(c) == 0 for c in candidates):
             candidates += [(expr, False) for expr in _sketch_edges(targets, objs, base)]
+        if kind == "face" and all(c[1] for c in candidates):  # among those that look the same way: a pocket's floor
+            candidates += _facing(targets, objs, base)
         candidates.sort(key=lambda c: (c[1] if one else rank(c), len(c[0])))
         for expr, fragile in candidates:
             if fragile and any(not x["fragile"] for x in selectors):
@@ -4867,7 +4888,7 @@ def api_help(name):
     import inspect
     import build123d
     name = name.strip().removeprefix("build123d.")
-    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole"):  # CAAD's own (build123d has Axis, not axis)
+    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole", "facing"):  # CAAD's own (build123d has Axis, not axis)
         return _caad_help(name)
     obj = build123d
     try:

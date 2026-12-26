@@ -88,7 +88,7 @@ def py_name(text, taken, fallback="part"):
 
 RESERVED = {"c", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
             "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "split",
-            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole"}
+            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole", "facing"}
 
 
 def picks(ref):
@@ -142,7 +142,8 @@ class Design:
         self.steps = []  # (Fusion name, "ok" | "partly" | "missing", [notes])
         self.notes = []
         self.user = {}
-        self.drills = {}  # sketch id -> the points of it that its (first) hole step uses
+        self.datums = []  # construction planes at an offset: (normal, how far along it, the offset)
+        self.drills = {}  # sketch id -> the points of it that hole steps use
         self.placed = {}  # occurrence id -> (part, transform)
 
     # Code so far
@@ -150,7 +151,7 @@ class Design:
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
         body = "\n".join(self.render(self.blocks))
-        used = {n for n in ("Constrained", "regions", "edges_of", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole") if re.search(rf"\b{n}\(", body)}
+        used = {n for n in ("Constrained", "regions", "edges_of", "facing", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -305,6 +306,12 @@ class Design:
             along = p.z_dir.dot(Plane(o).origin)
             if (tuple(p.x_dir) == x and tuple(p.z_dir) == z) and (Plane(o).origin - p.z_dir * along).length < 1e-9:
                 plane = Plane(origin=o, x_dir=x, z_dir=z)
+                for offset, d in self.offsets(plane):  # on a construction plane: the formula it's placed with
+                    if abs(along - d) < 1e-9:
+                        return f"Plane.{name}.offset({offset})", plane
+                    under = self.face_on(Plane(origin=plane.origin - plane.z_dir * d, x_dir=x, z_dir=z))
+                    if under:
+                        return f"plane_on(Plane.{name}, {under}).offset({offset})", plane
                 face = self.face_on(plane) if abs(along) > 1e-9 else None
                 if face:
                     return f"plane_on(Plane.{name}, {face})", plane
@@ -316,6 +323,28 @@ class Design:
         if face:  # the face gives the height
             return f"plane_on({code(tuple(round(v, 9) + 0.0 for v in plane.origin - plane.z_dir * level))}, {face})", plane
         return code(o), plane
+
+    def offsets(self, plane):
+        """[(code, number)] of the construction planes this plane is on that are at an offset from something."""
+        out = []
+        for normal, level, value in self.datums:
+            side = normal.dot(plane.z_dir)
+            if abs(abs(side) - 1) < 1e-9 and abs(plane.origin.dot(normal) - level) < 1e-6:
+                out.append(self.amount(value, 1 if side > 0 else -1))
+        return out
+
+    def datum(self, v):
+        """Remember a construction plane at an offset, for the sketches on it. True when it is one."""
+        from build123d import Vector
+        e = v.get("element") or {}
+        at = e.get("value") or {}
+        inputs = at.get("inputs") or []
+        if e.get("kind") != "plane" or len(inputs) != 1 or not at.get("resolved") or (inputs[0].get("value") or {}).get("kind") != "length" \
+                or ((inputs[0].get("role") or {}).get("relation") or {}).get("kind") != "offset":
+            return False
+        normal = Vector(*xyz(at["resolved"]["normal"]))
+        self.datums.append((normal, Vector(*xyz(at["resolved"]["origin"])).dot(normal), inputs[0]["value"]["value"]))
+        return True
 
     def face_on(self, plane):
         """What plane_on() is given for this plane: a wall an earlier sketch draws in it, or a face the parts have in it. Fusion's file doesn't say (in a way we can read) which
@@ -558,9 +587,10 @@ class Design:
                     ref[i] = names[i] = code_
                     known(e, {f"{code_}.{end}": turned(xy, pat["at"], pat["step"] * (k + 1)) for end in ("start", "end", "center")
                               for xy in [at.get(f"{names[pat['seeds'][j]]}.{end}")] if xy})
-        onto = []  # where holes go: points of their own, on what is drawn there
+        onto, drilled = [], {}  # where holes go: points of their own, on what is drawn there
         for i in self.drills.get(s["id"], []):
-            p, n = self.entities[i], self.new("point")
+            p = self.entities[i]
+            n = drilled[i] = self.new("point")
             body.append(f"{n} = c.point{pair(uv(self.geometry(p)['value']))}")
             if i in ref:
                 onto.append((f"c.coincident({n}, {ref[i]})", False))
@@ -591,7 +621,7 @@ class Design:
             notes.append(f"{len(dropped)} constraints left out: " + "; ".join(sorted(set(dropped))[:6]))
         if moved > TOL:
             notes.append(f"solving moved it by {moved:.3f} mm")
-        self.sk[s["id"]] = {"name": name, "plane": plane, "code": code, "lines": names}
+        self.sk[s["id"]] = {"name": name, "plane": plane, "code": code, "lines": names, "points": drilled}
         self.put(part, f"# Fusion: {self.features[s['owner']]['name']}\n" + "\n".join(lines))
         return notes, "partly" if odd or moved > TOL else "ok"
 
@@ -1100,12 +1130,13 @@ class Design:
         if not hit:
             raise Unsupported("it doesn't touch any of its bodies")
         used = sk
-        if used and (abs(abs(sk["plane"].z_dir.dot(down)) - 1) > 1e-6 or set(self.drills.get(self.entities[ids[0]]["sketch"], [])) != set(ids)):
+        if used and (abs(abs(sk["plane"].z_dir.dot(down)) - 1) > 1e-6 or not set(ids) <= set(sk["points"])):  # of one sketch, square to it
             used = None
+        only = "".join(f", {used['points'][i]}" for i in ids) if used and set(ids) != set(used["points"]) else ""
         if not used:  # a sketch of its own for its positions
             used = self.hole_sketch(places, down, hit[0], name)
             notes.append("its positions are numbers in a sketch of their own")
-        at = f"*points({used['name']}{', reverse=True' if used['plane'].z_dir.dot(down) > 0 else ''})"
+        at = f"*points({used['name']}{only}{', reverse=True' if used['plane'].z_dir.dot(down) > 0 else ''})"
         for part in hit:
             self.put(part, f"# Fusion: {name}\nwith Locations({at}):\n    {call}({', '.join(args)})")
         return notes
@@ -1166,7 +1197,10 @@ class Design:
         key = {"fillet": "radius", "chamfer": "length"}[kind]
         written = []
         for part, ix, s in self.edge_picks(v["sets"]):
-            size = s["size"]
+            section = s.get("section") or {}
+            size = s.get("size") or section.get("size") or {"kind": "variable"}
+            if (section.get("profile") or {}).get("kind", "circular") != "circular":
+                raise Unsupported(f"its rounding is {section['profile']['kind']}, not circular")
             if size["kind"] not in ("distance", "radius", "constant", "equal_distance"):
                 raise Unsupported(f"its size is {size['kind']}")
             written.append((part, f"# Fusion: {name}\n{kind}({self.edges_code(part, ix)}, {key}={self.amount(size['value'])[0]})"))
@@ -1348,6 +1382,8 @@ class Design:
         elif kind == "place":
             self.insert(v, f["name"])
         elif kind == "datum":
+            if self.datum(v):
+                return
             return ["a construction plane, axis or point: not written, what uses it has its position"]
         elif kind == "joint":
             self.joint(v, f["name"])
@@ -1363,8 +1399,9 @@ class Design:
                     at = self.hole_points(f["definition"]["operation"]["value"])
                 except Unsupported:
                     continue
-                if at and len({self.entities[i]["sketch"] for i in at}) == 1:
-                    self.drills.setdefault(self.entities[at[0]]["sketch"], at)
+                for i in at:
+                    mine = self.drills.setdefault(self.entities[i]["sketch"], [])
+                    mine += [i] * (i not in mine)
         pending = []  # sketches before the first body: they go into its block
         first = None
         for member in timeline:

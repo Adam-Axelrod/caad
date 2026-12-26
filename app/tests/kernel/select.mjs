@@ -52,6 +52,11 @@ with BuildPart() as plate:
             circle2 = c.circle((10, 0), ${r2})
     extrude(sk1.sketch, amount=5)
 ${chamfer}`;
+  const pick2 = (src, code) => {
+    call("run", src, "cup.py");
+    const idx = js(py.runPython(code));
+    return { idx, kind: "face", ...call("select", "face", idx) };
+  };
   const picks = (src, code) => {
     const r = call("run", src, "plate.py");
     check(r.ok, "it builds", r.error);
@@ -72,6 +77,12 @@ ${chamfer}`;
     };
     check(JSON.stringify(cut(2, 3)) === "[[-10,3],[10,3]]", "chamfered: 2 + 1", cut(2, 3));
     check(JSON.stringify(cut(4, 3)) === "[[-10,5],[10,3]]", "still that hole when it's the larger one");
+  });
+
+  test("the floor inside a pocket: the lowest face that looks up", () => {
+    const cup = "from build123d import *\n\nwith BuildPart() as cup:\n    Box(40, 30, 20)\n    with Locations((0, 0, 10)):\n        Box(32, 24, 30, mode=Mode.SUBTRACT)\n";
+    const s = pick2(cup, `fs=${S}.faces(); [i for i,f in enumerate(fs) if abs(f.center().Z + 5) < 1e-6]`);
+    check(s.selectors[0].expr === "facing(cup, Axis.Z).sort_by(Axis.Z)[0]" && !s.selectors[0].fragile && resolves(s), "not by its number among all levels", s.selectors);
   });
 
   test("edges_of: corners, a rim seen from its side, a curve without edges", () => {

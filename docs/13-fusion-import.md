@@ -26,11 +26,12 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Extrude of chosen regions | `extrude(regions(sk, [curves around it], ...))`; one per part it changes |
 | Two-sided extrude | The sketch moved to where it starts. The second side is measured the other way, so −5 starts 5 mm along |
 | Body | A part of its own, under Fusion's name |
+| Construction plane at an offset | The sketches on it are on `<what it is offset from>.offset(<its formula>)`; other construction planes, axes and points only give positions |
 | Split body | The new body starts as a copy; each copy is cut (`plane_through` a sketch line) |
 | Mirror into the same body | The same feature |
 | Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
-| Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch, or at some of a sketch's points: a sketch of its own with the positions as numbers |
+| Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
 | Linked design | A design of its own, inserted; its revolute joint a `revolute()` mate, checked against Fusion's position |
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.

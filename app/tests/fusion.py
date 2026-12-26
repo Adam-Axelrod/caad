@@ -62,7 +62,7 @@ wide = wider["ok"] and [*kernel._current["shape"].bounding_box().size]
 
 # A hollow box: a shell, blind holes at sketch points, a counterbore and a countersink placed without a sketch
 import math
-from build123d import Cone
+from build123d import Cone, fillet
 at = lambda x, y, z: dict(x=x, y=y, z=z)
 deg = lambda i, v: {**param(i, i, math.radians(v), f"{v}[deg]", {"value": "Hole1"}), "kind": {"kind": "quantity", "value": {"length": 0, "angle": 1}}}
 par = lambda i: {"kind": "parameter", "value": i}
@@ -75,21 +75,24 @@ placed = lambda *q: {"kind": "placed", "value": [{"resolved": p} for p in q]}
 tip = {"kind": "drill_point", "value": {"angle": par("a118"), "depth_to": "shoulder"}}
 rect = [(0, 0), (40, 0), (40, 30), (0, 30)]
 features = [feature("S1", "sketch", {}), extrude("E1", named(region([f"r{i}" for i in range(4)])), at_origin, amount("h20"), {"kind": "new_body"}),
+            feature("Fillet1", "fillet", {"sets": [{"section": {"size": {"kind": "radius", "value": par("r5")}, "profile": {"kind": "circular"}}, "edges": named(*(
+                {"witness": {"point": at(x, y, 10), "endpoints": [at(x, y, 0), at(x, y, 20)]}} for x, y in rect))}]}),
             feature("Shell1", "shell", {"removed": named(face(at(20, 15, 20), at(0, 0, 1))), "thickness": {"kind": "one_side", "value": {"value": par("t2"), "side": {"kind": "inside"}}}, "faces": []}),
             feature("S2", "sketch", {}),
             hole_at("Hole1", {"kind": "points", "value": {"points": named(*({"target": {"kind": "sketch_entity", "value": q}} for q in ("q1", "q2")))}},
                     face(at(20, 15, 2), at(0, 0, 1)), at(0, 0, -1), "w25", amount("one"), {"kind": "plain"}, tip),
-            hole_at("Hole2", placed(at(20, 8, 2)), face(at(20, 15, 2), at(0, 0, 1)), at(0, 0, -1), "w3", {"kind": "through_all"}, {"kind": "counterbore", "value": {"diameter": par("w6"), "depth": par("one")}}, tip),
+            hole_at("Hole2", {"kind": "points", "value": {"points": named({"target": {"kind": "sketch_entity", "value": "q3"}})}}, face(at(20, 15, 2), at(0, 0, 1)), at(0, 0, -1), "w3", {"kind": "through_all"}, {"kind": "counterbore", "value": {"diameter": par("w6"), "depth": par("one")}}, tip),
             hole_at("Hole3", placed(at(20, 22, 0)), face(at(20, 15, 0), at(0, 0, 1)), at(0, 0, 1), "w3", {"kind": "through_all"}, {"kind": "countersink", "value": {"diameter": par("w6"), "angle": par("a90")}}, tip)]
 doc2 = {**doc, "geometry": {"bodies": [{"id": "b2", "kind": "solid", "name": "Box"}]}, "design": {
-    "parameters": [param(i, i, v, f"{v}[mm]", {"value": "S1"}) for i, v in (("h20", 20), ("t2", 2), ("w25", 2.5), ("one", 1), ("w3", 3), ("w6", 6))] + [deg("a118", 118), deg("a90", 90)],
+    "parameters": [param(i, i, v, f"{v}[mm]", {"value": "S1"}) for i, v in (("h20", 20), ("t2", 2), ("w25", 2.5), ("one", 1), ("w3", 3), ("w6", 6), ("r5", 5))] + [deg("a118", 118), deg("a90", 90)],
     "sketches": [{"id": "s1", "owner": "S1", "plane": {"resolved": XY}}, {"id": "s2", "owner": "S2", "plane": {"resolved": {**XY, "origin": at(0, 0, 2)}}}],
     "sketch_entities": [curve(f"r{i}", "line", {"start": uv(*rect[i]), "end": uv(*rect[(i + 1) % 4])}) for i in range(4)] + [
-        of("k", "s2", "circle", {"center": uv(32, 15), "radius": 4}), of("q1", "s2", "point", uv(8, 15)), of("q2", "s2", "point", uv(32, 15), roles=[{"of": "k"}])],
+        of("k", "s2", "circle", {"center": uv(32, 15), "radius": 4}), of("q1", "s2", "point", uv(8, 15)), of("q2", "s2", "point", uv(32, 15), roles=[{"of": "k"}]), of("q3", "s2", "point", uv(20, 8))],
     "sketch_constraints": [], "features": features,
     "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in features]}}]}}
 low, high = (Align.CENTER, Align.CENTER, Align.MIN), (Align.CENTER, Align.CENTER, Align.MAX)
-box = Box(40, 30, 20, align=corner) - Pos(2, 2, 2) * Box(36, 26, 18, align=corner)
+block = lambda x, y, z, r: fillet((b := Box(x, y, z, align=corner)).edges().filter_by(Axis.Z), r)
+box = block(40, 30, 20, 5) - Pos(2, 2, 2) * block(36, 26, 18, 3)
 for x in (8, 32):
     box -= Pos(x, 15, 1) * Cylinder(1.25, 1, align=low)
     box -= Pos(x, 15, 1) * Cone(0, 1.25, 1.25 / math.tan(math.radians(59)), align=high)

@@ -473,6 +473,26 @@ with BuildPart() as p:
     check(!bad.ok && /can't be hollowed out/.test(bad.error.message), "too thick: an error, not the part unchanged", bad.error);
   });
 
+  test("holes at some of a sketch's points: the dialog keeps them", () => {
+    const src = `from build123d import *
+from caad import Constrained, points
+
+with BuildPart() as p:
+    Box(40, 30, 10)
+    with BuildSketch(Plane.XY.offset(5), mode=Mode.PRIVATE) as sk1:
+        with Constrained() as c:
+            point1 = c.point(-10, 0)
+            point2 = c.point(10, 0)
+    with Locations(*points(sk1, point2)):
+        Hole(radius=2)
+`;
+    check(Math.abs(vol(src) - (12000 - Math.PI * 40)) < 1e-3, "one hole", vol(src));
+    check(field(call("read_feature", src, 2), "locations").expr === "*points(sk1, point2)", "At names it");
+    const turned = patch(src, 2, { reverse: "True" });
+    check(turned.includes("*points(sk1, point2, reverse=True)"), "drilling the other way keeps the point", turned);
+    check(patch(src, 2, { locations: "*points(sk1)" }).includes("*points(sk1)):"), "or all of them");
+  });
+
   test("a drilled hole: a pointed bottom; a hole's type changes to it and back", () => {
     const src = "from build123d import *\n\nwith BuildPart() as box:\n    Box(40, 30, 20)\n    with Locations((0, 0, 10)):\n        Hole(radius=2, depth=5)\n";
     const flat = Math.PI * 4 * 5, tip = (Math.PI * 4 * (2 / Math.tan((59 * Math.PI) / 180))) / 3;

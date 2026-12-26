@@ -27,11 +27,13 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   const box = out.box;
   assert.match(box.src, /shell\(box\.faces\(\)\.sort_by\(Axis\.Z\)\[-1\], thickness=2\)/, "a shell, by its open face");
   assert.match(box.src, /point1 = c\.point\(.*\n[^]*c\.coincident\(point\d, circle1\.center\)/, "holes at points of the sketch, one on a circle's centre");
-  assert.match(box.src, /with Locations\(\*points\(sk2\)\):\n        drilled_hole\(radius=1\.25, depth=1\)/, "a blind hole with its drill point");
-  assert.match(box.src, /CounterBoreHole\(radius=1\.5, counter_bore_radius=3, counter_bore_depth=1\)/);
+  assert.match(box.src, /with Locations\(\*points\(sk2, point1, point2\)\):\n        drilled_hole\(radius=1\.25, depth=1\)/, "a blind hole with its drill point");
+  assert.match(box.src, /fillet\(edges_of\(box, sk1, [^)]*\), radius=5\)/, "a fillet, whose radius is in its section");
+  assert.match(box.src, /plane_on\(Plane\.XY, facing\(box, Axis\.Z\)\.sort_by\(Axis\.Z\)\[0\]\)/, "a sketch on the inside floor follows it");
+  assert.match(box.src, /\*points\(sk2, point3\)\):\n        CounterBoreHole\(radius=1\.5, counter_bore_radius=3, counter_bore_depth=1\)/);
   assert.match(box.src, /CounterSinkHole\(radius=1\.5, counter_sink_radius=3, counter_sink_angle=90\)/);
   assert.match(box.src, /points\(sk\d, reverse=True\)/, "drilled from below: the other way");
-  assert.deepEqual(box.steps.map((s) => s[1]).join(), "ok,ok,ok,ok,ok,partly,partly", out.report);
+  assert.deepEqual(box.steps.map((s) => s[1]).join(), "ok,ok,ok,ok,ok,ok,ok,partly", out.report);
   assert.equal(box.result[0][3], true, JSON.stringify(box.result));
   assert.equal(Math.round(out.wider[0]), 60, "changing the parameter changes the part");
 });
