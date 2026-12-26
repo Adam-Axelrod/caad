@@ -158,6 +158,26 @@ with BuildPart() as pull:
   check((await code()).includes("amount=25") && Math.abs((await volume()) - 20_000) < 0.1 && !(await page.$(".handle")), "OK writes amount=25; the arrow goes", await code());
 });
 
+step("shell: from the selected face, with an arrow for the wall", async () => {
+  await open("shelled", BLOCK);
+  await still();
+  await page.click('#commands [data-command="shell"]');
+  check(!(await page.$("#feature-panel:not([hidden])")), "nothing selected: it says what to select");
+  await page.evaluate(async () => {
+    const r = await window.caad.kernel.highlightIndices(`block.faces().sort_by(Axis.Z)[-1]`);
+    window.caad.viewer.onSelect(r.faces.map((index) => ({ kind: "face", index })));
+  });
+  await page.waitForFunction(() => window.caad.state.selection.length === 1, { timeout: 30_000 });
+  const solid = await volume();
+  await page.click('#commands [data-command="shell"]');
+  await previewed();
+  await still();
+  check((await fieldValue("thickness")) === "2" && (await volume()) < solid / 1.5 && !!(await grip()), "hollow at once, 2 mm, with an arrow", await volume());
+  await app.shot("direct-6-shell.png");
+  await ok();
+  check(/from caad import shell\n/.test(await code()) && (await code()).includes("shell(block.faces().sort_by(Axis.Z)[-1], thickness=2)"), "written", await code());
+});
+
 step("fillet and chamfer: an arrow at the edge", async () => {
   for (const [command, field] of [["fillet", "radius"], ["chamfer", "length"]]) {
     await open(`edge_${command}`, BLOCK);

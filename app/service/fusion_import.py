@@ -88,7 +88,7 @@ def py_name(text, taken, fallback="part"):
 
 RESERVED = {"c", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
             "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "split",
-            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset"}
+            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole"}
 
 
 def picks(ref):
@@ -142,6 +142,7 @@ class Design:
         self.steps = []  # (Fusion name, "ok" | "partly" | "missing", [notes])
         self.notes = []
         self.user = {}
+        self.drills = {}  # sketch id -> the points of it that its (first) hole step uses
         self.placed = {}  # occurrence id -> (part, transform)
 
     # Code so far
@@ -149,7 +150,7 @@ class Design:
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
         body = "\n".join(self.render(self.blocks))
-        used = {n for n in ("Constrained", "regions", "edges_of", "plane_through", "plane_on", "axis", "place", "revolute") if re.search(rf"\b{n}\(", body)}
+        used = {n for n in ("Constrained", "regions", "edges_of", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -557,10 +558,20 @@ class Design:
                     ref[i] = names[i] = code_
                     known(e, {f"{code_}.{end}": turned(xy, pat["at"], pat["step"] * (k + 1)) for end in ("start", "end", "center")
                               for xy in [at.get(f"{names[pat['seeds'][j]]}.{end}")] if xy})
+        onto = []  # where holes go: points of their own, on what is drawn there
+        for i in self.drills.get(s["id"], []):
+            p, n = self.entities[i], self.new("point")
+            body.append(f"{n} = c.point{pair(uv(self.geometry(p)['value']))}")
+            if i in ref:
+                onto.append((f"c.coincident({n}, {ref[i]})", False))
+            else:
+                ref[i], at[n] = n, uv(self.geometry(p)["value"])
+                if self.fixed(p):
+                    onto.append((f"c.fix({n})", False))
         done = {pat["id"] for pat in patterns}
         fixed = {e["id"] for e in mine if self.fixed(e)}
 
-        wanted, dropped = [], []
+        wanted, dropped = onto, []
         for con in self.constraints:
             if con["sketch"] != s["id"] or con["id"] in done:
                 continue
@@ -985,6 +996,132 @@ class Design:
         far = f"until=Until.LAST, dir={'-' if sign < 0 else ''}{sk['name']}.sketch.faces()[0].normal_at()"
         self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={end}'}", tool, name)
 
+    def shell(self, v, name):
+        from build123d import GeomType, Vector, Vertex
+        thickness = v["thickness"]
+        if thickness["kind"] != "one_side":
+            raise Unsupported("its wall goes both ways")
+        if v.get("faces"):
+            raise Unsupported("some walls have a thickness of their own")
+        removed = (v.get("removed") or {}).get("picks") or {}
+        chosen = (removed.get("value") or {}).get("resolved") if removed.get("kind") == "rule" else None
+        found, every = {}, self.kernel._objs("face")
+        for p in chosen or (picks(v["removed"]) if removed else []):
+            s = (p.get("witness") or {}).get("surface")
+            if not s or s["kind"] != "plane":
+                raise Unsupported("one of its open faces isn't flat")
+            o, n = Vector(*xyz(s["origin"])), Vector(*xyz(s["normal"]))
+            level = [i for i, (f, _, _) in enumerate(every) if f.geom_type == GeomType.PLANE and abs(f.normal_at().dot(n)) > 1 - 1e-6 and abs((f.center() - o).dot(n)) < TOL]
+            near = [i for i in level if every[i][0].distance_to(Vertex(*o)) < TOL] or level  # the surface's own origin may be off the face
+            if len(near) != 1:
+                raise Unsupported(f"{len(near) or 'none'} of the faces here match one of its open faces")
+            found.setdefault(every[near[0]][1], []).append(near[0])
+        if not found:
+            found = {p: [] for p in self.targets(self.resolved(v.get("bodies") or {}))}
+        if not found:
+            raise Unsupported("its body couldn't be told apart")
+        t = self.amount(thickness["value"]["value"])[0]
+        out = ", outside=True" if thickness["value"]["side"]["kind"] == "outside" else ""
+        lines = [(part, (self.kernel.select("face", sorted(set(ix)))["selectors"][0]["expr"] + ", ") if ix else "") for part, ix in found.items()]
+        for part, faces in lines:
+            self.put(part, f"# Fusion: {name}\nshell({faces}thickness={t}{out})")
+
+    @staticmethod
+    def hole_points(v):
+        """The sketch points a hole step is at, [] when it is placed another way."""
+        at = v["positions"]
+        if at["kind"] != "points":
+            return []
+        return [p["target"]["value"] for p in picks(at["value"]["points"]) if p["target"]["kind"] == "sketch_entity"]
+
+    def hole(self, v, name):
+        from build123d import Plane, Solid, Vector
+        notes, shape = [], v["shape"]
+        if shape["kind"] != "bore":
+            raise Unsupported(f"its shape is {shape['kind']}")
+
+        def half(amount):
+            code, value = self.amount(amount)
+            return num(value / 2) if re.fullmatch(r"-?[\d.]+", code) else f"{code} / 2" if code.isidentifier() else f"({code}) / 2", value / 2
+        radius, r = half(shape["diameter"])
+        through = v["extent"]["kind"] == "through_all"
+        if not through and v["extent"]["kind"] != "amount":
+            raise Unsupported(f"it ends at {v['extent']['kind']}")
+        depth, d = (None, None) if through else self.amount(v["extent"]["value"])
+        head, bottom = shape["head"], shape["bottom"]
+        args, call = [f"radius={radius}"], "Hole"
+        if head["kind"] in ("counterbore", "spotface"):
+            call = "CounterBoreHole"
+            args += [f"counter_bore_radius={half(head['value']['diameter'])[0]}", f"counter_bore_depth={self.amount(head['value']['depth'])[0]}"]
+        elif head["kind"] == "countersink":
+            call = "CounterSinkHole"
+            args += [f"counter_sink_radius={half(head['value']['diameter'])[0]}", f"counter_sink_angle={self.amount(head['value']['angle'])[0]}"]
+        elif head["kind"] != "plain":
+            raise Unsupported(f"its head is {head['kind']}")
+        if bottom["kind"] == "drill_point" and not through:
+            angle, a = self.amount(bottom["value"]["angle"])
+            if bottom["value"].get("depth_to") == "tip":
+                d -= r / math.tan(math.radians(a / 2))
+                depth = num(d)
+            if call == "Hole":
+                call = "drilled_hole"
+                args += [f"tip_angle={angle}"] if abs(a - 118) > 1e-6 else []
+            else:
+                notes.append("its bottom is flat here, pointed in Fusion")
+        elif bottom["kind"] not in ("flat", "drill_point"):
+            raise Unsupported(f"its bottom is {bottom['kind']}")
+        if v.get("thread"):
+            notes.append("its thread isn't made")
+        args += [f"depth={depth}"] if depth else []
+
+        down = Vector(*xyz(v["direction"]["resolved"]))
+        ids = self.hole_points(v)
+        sk = self.sk.get(self.entities[ids[0]]["sketch"]) if ids else None
+        if ids:
+            if any(self.entities[i]["sketch"] not in self.sk for i in ids):
+                raise Unsupported("its sketch wasn't imported")
+            places = [self.sk[self.entities[i]["sketch"]]["plane"].from_local_coords((*uv(self.geometry(self.entities[i])["value"]), 0)) for i in ids]
+        elif v["positions"]["kind"] == "placed":
+            places = [Vector(*xyz(p["resolved"])) for p in v["positions"]["value"]]
+        else:
+            raise Unsupported("its positions couldn't be read")
+        for p in picks(v["start"]) if v.get("start") else []:  # from this face, also when the points are drawn elsewhere
+            s = (p.get("witness") or {}).get("surface")
+            if s and s["kind"] == "plane":
+                places = [q + down * (Vector(*xyz(s["origin"])) - q).dot(down) for q in places]
+                if sk and abs((places[0] - sk["plane"].origin).dot(down)) > 1e-6:
+                    sk = None
+        size = d or sum(p.bounding_box().diagonal for p in self.shapes().values()) + places[0].length
+        tools = [Solid.make_cylinder(r, size, Plane(q, z_dir=down)) for q in places]
+        targets = v.get("targets") or {}
+        shapes = self.shapes()
+        hit = self.targets(self.resolved(targets)) if targets.get("kind") == "selected" else list(self.parts)
+        hit = [p for p in hit if p in shapes and any(overlap(shapes[p], t) > 1e-6 for t in tools)]
+        if not hit:
+            raise Unsupported("it doesn't touch any of its bodies")
+        used = sk
+        if used and (abs(abs(sk["plane"].z_dir.dot(down)) - 1) > 1e-6 or set(self.drills.get(self.entities[ids[0]]["sketch"], [])) != set(ids)):
+            used = None
+        if not used:  # a sketch of its own for its positions
+            used = self.hole_sketch(places, down, hit[0], name)
+            notes.append("its positions are numbers in a sketch of their own")
+        at = f"*points({used['name']}{', reverse=True' if used['plane'].z_dir.dot(down) > 0 else ''})"
+        for part in hit:
+            self.put(part, f"# Fusion: {name}\nwith Locations({at}):\n    {call}({', '.join(args)})")
+        return notes
+
+    def hole_sketch(self, places, down, part, name):
+        """A sketch with a point at each of `places`, square to the drilling direction."""
+        from build123d import Plane
+        base = next((p for p in (Plane.XY, Plane.XZ, Plane.YZ) if abs(abs(p.z_dir.dot(down)) - 1) < 1e-9), None) or Plane((0, 0, 0), z_dir=-down)
+        origin = base.z_dir * places[0].dot(base.z_dir)
+        axes = {k: dict(zip("xyz", q)) for k, q in (("origin", origin), ("x_axis", base.x_dir), ("z_axis", base.z_dir))}
+        code, plane = self.plane({"plane": {"resolved": axes}})
+        sk = self.new("sk")
+        body = [f"        {self.new('point')} = c.point{pair(tuple(plane.to_local_coords(q))[:2])}" for q in places]
+        self.put(part, "\n".join([f"# Fusion: {name}, where its holes go", f"with BuildSketch({code}, mode=Mode.PRIVATE) as {sk}:", "    with Constrained() as c:", *body]))
+        return {"name": sk, "plane": plane}
+
     def edge_picks(self, sets):
         """[(part, [edge index], size)] of a fillet's or chamfer's edge sets, found on the model as it is now."""
         from build123d import Vertex
@@ -1200,6 +1337,10 @@ class Design:
             self.extrude(v, f["name"])
         elif kind in ("fillet", "chamfer"):
             self.rounded(v, f["name"], kind)
+        elif kind == "hole":
+            return self.hole(v, f["name"])
+        elif kind == "shell":
+            self.shell(v, f["name"])
         elif kind == "pattern":
             self.pattern(v, f["name"])
         elif kind == "split":
@@ -1215,6 +1356,15 @@ class Design:
 
     def write(self, timeline):
         self.write_parameters()
+        for member in timeline:
+            f = self.features.get(member.get("value"))
+            if f and f["definition"]["operation"]["kind"] == "hole":
+                try:
+                    at = self.hole_points(f["definition"]["operation"]["value"])
+                except Unsupported:
+                    continue
+                if at and len({self.entities[i]["sketch"] for i in at}) == 1:
+                    self.drills.setdefault(self.entities[at[0]]["sketch"], at)
         pending = []  # sketches before the first body: they go into its block
         first = None
         for member in timeline:

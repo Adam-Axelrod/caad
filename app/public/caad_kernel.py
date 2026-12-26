@@ -354,7 +354,8 @@ FEATURE_TYPES = {
         "fields": [
             _HOLE_PART,
             {"name": "kind", "label": "Type", "type": "choice", "pseudo": True,
-             "options": _choices(("Hole", "Simple"), ("CounterBoreHole", "Counterbore"), ("CounterSinkHole", "Countersink"))},
+             "options": _choices(("Hole", "Simple"), ("CounterBoreHole", "Counterbore"), ("CounterSinkHole", "Countersink"),
+                                 ("drilled_hole", "Drilled (pointed)"))},
             {"name": "locations", "label": "At", "type": "choice", "pseudo": True},  # options: the sketches with points
             {"name": "reverse", "label": "Drill the other way", "type": "bool", "pseudo": True},   # points(sk, reverse=True)
             {"name": "far", "label": "Start at the far side", "type": "bool", "pseudo": True},     # points(sk, far=<part>)
@@ -363,11 +364,20 @@ FEATURE_TYPES = {
             {"name": "counter_bore_depth", "label": "Counterbore depth", "type": "number", "show_if": {"kind": "CounterBoreHole"}},
             {"name": "counter_sink_radius", "label": "Countersink radius", "type": "number", "show_if": {"kind": "CounterSinkHole"}},
             {"name": "counter_sink_angle", "label": "Countersink angle", "type": "number", "show_if": {"kind": "CounterSinkHole"}},
+            {"name": "tip_angle", "label": "Point angle", "type": "number", "show_if": {"kind": "drilled_hole"}},
             {"name": "depth", "label": "Depth", "type": "number", "placeholder": "through all"},
         ],
-        "label": lambda a, p: f"{ {'CounterBoreHole': 'Counterbore hole', 'CounterSinkHole': 'Countersink hole'}.get(a.get('kind'), 'Hole')}"
+        "label": lambda a, p: f"{ {'CounterBoreHole': 'Counterbore hole', 'CounterSinkHole': 'Countersink hole', 'drilled_hole': 'Drilled hole'}.get(a.get('kind'), 'Hole')}"
                               f" r = {_num(a.get('radius'))}" + (f", depth {_num(a['depth'])}" if a.get("depth") else "")
                               + (f" at {a['at'][len('*points('):-1]}" if (a.get("at") or "").startswith("*points(") else ""),
+    },
+    "shell": {  # caad's (docs/13)
+        "fields": [
+            {"name": "openings", "label": "Open faces", "type": "faces"},
+            {"name": "thickness", "label": "Thickness", "type": "number"},
+            {"name": "outside", "label": "Wall on the outside", "type": "bool"},
+        ],
+        "label": lambda a, p: f"Shell {_num(a.get('thickness'))}" + (", outside" if a.get("outside") == "True" else "") + ("" if a.get("openings") else ", closed"),
     },
     "fillet": {
         "fields": [
@@ -400,7 +410,7 @@ def _signature(name):
     """Signature of a build123d function, or of a class's constructor; None if it isn't one. caad's mate and place
     helpers too (docs/08)."""
     import build123d
-    if name in _MATES or name == "place":
+    if name in _MATES or name in ("place", "shell", "drilled_hole"):
         import caad
         return inspect.signature(getattr(caad, name))
     obj = getattr(build123d, name, None)
@@ -431,7 +441,7 @@ def _bind(call, sig):
     return out
 
 
-_HOLES = ("Hole", "CounterBoreHole", "CounterSinkHole")
+_HOLES = ("Hole", "CounterBoreHole", "CounterSinkHole", "drilled_hole")
 
 
 def _located_parts(stmt):
@@ -725,7 +735,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "color", "edges_of", "flip", "onto", "plane_on", "points", "regions") + _MATES + ("place",):
+    for name in ("axis", "color", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -803,7 +813,7 @@ def _evaluate(expr, env):
         import caad
         # caad's helpers, which writing the feature imports when it uses them (_ensure_caad_imports): a new
         # extrude of selected regions shows its value before the file imports regions()
-        env = {**{k: getattr(caad, k) for k in ("axis", "edges_of", "flip", "onto", "plane_on", "points", "regions")}, **env}
+        env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
         return {"value": _describe_value(eval(expr, env)), "error": None}
     except Exception as e:  # noqa: BLE001 - shown in the dialog
         return {"value": None, "error": f"{type(e).__name__}: {e}"}
@@ -900,7 +910,7 @@ def feature_grips(kind, exprs):
     import caad
     from build123d import Vector
     env = globals().get("_edit_env") or _env()
-    env = {**{k: getattr(caad, k) for k in ("axis", "edges_of", "flip", "onto", "plane_on", "points", "regions")}, **env}
+    env = {**{k: getattr(caad, k) for k in ("axis", "drilled_hole", "edges_of", "flip", "onto", "plane_on", "points", "regions", "shell")}, **env}
     exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
     val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
     xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
@@ -945,6 +955,13 @@ def feature_grips(kind, exprs):
             away = sum(normals, Vector())  # between the faces the edge joins, out of the part
             if normals:
                 length("radius" if kind == "fillet" else "length", at, away if away.length > 1e-3 else normals[0])
+        elif kind == "shell":  # at the middle of an open face's longest edge, into the wall it's on
+            face = faces("openings")[0]
+            edge = max(face.edges(), key=lambda e: e.length)
+            at = edge.position_at(0.5)
+            owner = face.topo_parent or next(b._obj for b in env.values() if isinstance(b, BuildPart) and b._obj is not None and any(f.is_same(face) for f in b._obj.faces()))
+            wall = next(f for f in owner.faces() if not f.is_same(face) and any(e.is_same(edge) for e in f.edges()))
+            length("thickness", at, wall.normal_at(at) * (1 if exprs.get("outside") == "True" else -1))
         elif kind == "hole":
             loc = eval(f"[{exprs['locations']}]", dict(env))[0]  # noqa: S307
             place = Plane(loc) if hasattr(loc, "position") else Plane(Vector(*loc) if isinstance(loc, tuple) else Vector(loc))
@@ -1181,8 +1198,8 @@ def patch_feature(src, index, kind, changes):
         out = _patch_one(out, index, name, changes[name])
     if mirror:
         out = _patch_mirror(out, index, mirror)
-    elif kind in ("fillet", "chamfer") and changes.get("objects"):  # the part follows its edges
-        target = _part_of_expr(out, changes["objects"], before[index]["part"])
+    elif changes.get(_PICKED.get(kind)):  # the part follows its edges or faces
+        target = _part_of_expr(out, changes[_PICKED[kind]], before[index]["part"])
         if target:
             out = _change_part(out, index, target, False)
     if new_part is not None and part in (None, NEW_PART):
@@ -1393,7 +1410,8 @@ def onto_expr(expr, part, on):
     return f"onto({brought[0]}, {expr}, on={part}" + (f", at={brought[1]}" if brought[1] else "") + ")" if brought else expr
 
 
-_PART_KINDS = ("extrude", "revolve", "mirror", "hole", "fillet", "chamfer")  # features that can change part
+_PICKED = {"fillet": "objects", "chamfer": "objects", "shell": "openings"}  # what is picked on the part itself
+_PART_KINDS = ("extrude", "revolve", "mirror", "hole", "fillet", "chamfer", "shell")  # features that can change part
 
 
 def _made_before(src, stmt, own):
@@ -1410,7 +1428,8 @@ def _part_of_expr(src, expr, own):
     except SyntaxError:
         return None
     if len(named) > 1:
-        raise ValueError(f"Those are edges of {', '.join(sorted(named))}: select edges of one part (a fillet or chamfer works on one part).")
+        things = "faces" if ".faces()" in expr and ".edges()" not in expr else "edges"
+        raise ValueError(f"Those are {things} of {', '.join(sorted(named))}: select {things} of one part (a fillet, chamfer or shell works on one part).")
     return next(iter(named), None)
 
 
@@ -1462,7 +1481,7 @@ def _change_part(src, index, part, new):
     feats = analyze(src)["features"]
     f = feats[index]
     if f["kind"] not in _PART_KINDS:
-        raise ValueError("Only an extrude, revolve, mirror, hole, fillet or chamfer can change part.")
+        raise ValueError("Only an extrude, revolve, mirror, hole, fillet, chamfer or shell can change part.")
     if new and f["kind"] not in ("extrude", "revolve", "mirror"):
         raise ValueError(f"A {f['kind']} works on a part made before it: it can't make a new part.")
     if not new and part == f["part"]:
@@ -1674,8 +1693,8 @@ def insert_feature(src, after, kind, params):
             part = _sketch_part(src, sketch) if sketch else _part_of_expr(src, expr, None) if isinstance(expr, str) else None
         except ValueError:  # faces of several parts
             part = None
-    if not part and kind in ("fillet", "chamfer", "mirror"):  # the part of its edges, or of the face it mirrors about
-        expr = params.get("objects" if kind != "mirror" else "about")
+    if not part and (kind in _PICKED or kind == "mirror"):  # the part of its edges or faces, or of the face it mirrors about
+        expr = params.get(_PICKED.get(kind, "about"))
         part = _part_of_expr(src, expr, None) if isinstance(expr, str) else None
     if not part and kind == "hole":  # the part of the face its sketch is on, else the sketch's part
         at = params.get("locations")
@@ -1697,8 +1716,8 @@ def insert_feature(src, after, kind, params):
         if target and _drills_away(src, after, target["sketch"]):
             at = _points_call(target["sketch"], True, None)
         lines = [f"with Locations({at}):", "    " + _create(cls, params)[0]]
-        if "points(" in at:
-            src = _ensure_import(src, "caad", "points")
+        for helper in ["points"] * ("points(" in at) + [cls] * (cls == "drilled_hole"):
+            src = _ensure_import(src, "caad", helper)
     elif kind == "plane":
         feats = analyze(src)["features"]
         planes = _plane_names(feats if after is None else feats[:after + 1])
@@ -1712,6 +1731,8 @@ def insert_feature(src, after, kind, params):
         lines = [f"{name} = {_plane_expr({**parts, 'base': base})}"]
     else:
         lines = _create(kind, params)
+        if kind == "shell":
+            src = _ensure_import(src, "caad", "shell")
     placed = _place(src, after, lines)
     if part and kind in _PART_KINDS and part != analyze(placed["src"])["features"][placed["index"]]["part"]:
         placed["src"] = _change_part(placed["src"], placed["index"], part, False)
@@ -4846,7 +4867,7 @@ def api_help(name):
     import inspect
     import build123d
     name = name.strip().removeprefix("build123d.")
-    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through"):  # CAAD's own (build123d has Axis, not axis)
+    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole"):  # CAAD's own (build123d has Axis, not axis)
         return _caad_help(name)
     obj = build123d
     try:

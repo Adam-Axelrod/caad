@@ -26,7 +26,7 @@ feature = lambda i, kind, v: {"id": i, "name": i, "definition": {"operation": {"
 extrude = lambda i, profile, start, end, op, reversed=False: feature(i, "extrude", {"profile": profile, "direction": {"kind": "profile_normal", "reversed": {"value": reversed}},
     "origin": {"kind": "profile_plane"}, "span": {"kind": "between", "start": start, "end": end}, "output": {"body": {"kind": "solid"}, "boolean": op}})
 at_origin = {"kind": "at_origin"}
-timeline = ["Sketch1", "Extrude1", "Extrude2", "Chamfer1", "Shell1"]
+timeline = ["Sketch1", "Extrude1", "Extrude2", "Chamfer1", "Sweep1"]
 doc = {
     "geometry": {"bodies": [{"id": "b1", "kind": "solid", "name": "Base Plate"}]},
     "model": {"occurrences": [], "product_definitions": [{"id": "f3d:model:product-definition#root"}]},
@@ -49,7 +49,7 @@ doc = {
                      extrude("Extrude2", named(region(["h"])), at_origin, amount("d6"), {"kind": "apply", "op": {"kind": "cut"}, "targets": {"kind": "all"}}),
                      feature("Chamfer1", "chamfer", {"sets": [{"edges": {"picks": {"kind": "named", "value": [{"witness": {"point": dict(x=0, y=0, z=5),
                          "endpoints": [dict(x=0, y=0, z=2), dict(x=0, y=0, z=12)]}}]}}, "size": {"kind": "distance", "value": {"kind": "parameter", "value": "d7"}}}]}),
-                     feature("Shell1", "shell", {})],
+                     feature("Sweep1", "sweep", {})],
         "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": t} for t in timeline]}}]}}
 corner = (Align.MIN, Align.MIN, Align.MIN)
 solid = Pos(0, 0, 2) * Box(40, 20, 10, align=corner) - Pos(10, 10, 0) * Cylinder(3, 7, align=(Align.CENTER, Align.CENTER, Align.MIN))
@@ -58,4 +58,44 @@ export_step(solid, path := os.path.join(__import__("tempfile").gettempdir(), "fu
 files, designs = fi.convert(kernel, doc, open(path, "rb").read(), "Test Plate")
 source = files["test_plate"]
 wider = kernel.run(source.replace("width = 40", "width = 60"), "designs/test_plate.py")
-print(json.dumps({"files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wider["ok"] and kernel._current["shape"].bounding_box().size.to_tuple() if hasattr(kernel._current["shape"].bounding_box().size, "to_tuple") else [*kernel._current["shape"].bounding_box().size]}))
+wide = wider["ok"] and [*kernel._current["shape"].bounding_box().size]
+
+# A hollow box: a shell, blind holes at sketch points, a counterbore and a countersink placed without a sketch
+import math
+from build123d import Cone
+at = lambda x, y, z: dict(x=x, y=y, z=z)
+deg = lambda i, v: {**param(i, i, math.radians(v), f"{v}[deg]", {"value": "Hole1"}), "kind": {"kind": "quantity", "value": {"length": 0, "angle": 1}}}
+par = lambda i: {"kind": "parameter", "value": i}
+face = lambda o, n: {"witness": {"surface": {"kind": "plane", "origin": o, "normal": n}}}
+of = lambda i, sketch, kind, v, **more: {**curve(i, kind, v), "sketch": sketch, **more}
+def hole_at(name, positions, start, down, diameter, extent, head, bottom):
+    return feature(name, "hole", {"positions": positions, "start": named(start), "direction": {"resolved": down}, "extent": extent, "targets": {"kind": "all"},
+        "shape": {"kind": "bore", "diameter": par(diameter), "head": head, "bottom": bottom}})
+placed = lambda *q: {"kind": "placed", "value": [{"resolved": p} for p in q]}
+tip = {"kind": "drill_point", "value": {"angle": par("a118"), "depth_to": "shoulder"}}
+rect = [(0, 0), (40, 0), (40, 30), (0, 30)]
+features = [feature("S1", "sketch", {}), extrude("E1", named(region([f"r{i}" for i in range(4)])), at_origin, amount("h20"), {"kind": "new_body"}),
+            feature("Shell1", "shell", {"removed": named(face(at(20, 15, 20), at(0, 0, 1))), "thickness": {"kind": "one_side", "value": {"value": par("t2"), "side": {"kind": "inside"}}}, "faces": []}),
+            feature("S2", "sketch", {}),
+            hole_at("Hole1", {"kind": "points", "value": {"points": named(*({"target": {"kind": "sketch_entity", "value": q}} for q in ("q1", "q2")))}},
+                    face(at(20, 15, 2), at(0, 0, 1)), at(0, 0, -1), "w25", amount("one"), {"kind": "plain"}, tip),
+            hole_at("Hole2", placed(at(20, 8, 2)), face(at(20, 15, 2), at(0, 0, 1)), at(0, 0, -1), "w3", {"kind": "through_all"}, {"kind": "counterbore", "value": {"diameter": par("w6"), "depth": par("one")}}, tip),
+            hole_at("Hole3", placed(at(20, 22, 0)), face(at(20, 15, 0), at(0, 0, 1)), at(0, 0, 1), "w3", {"kind": "through_all"}, {"kind": "countersink", "value": {"diameter": par("w6"), "angle": par("a90")}}, tip)]
+doc2 = {**doc, "geometry": {"bodies": [{"id": "b2", "kind": "solid", "name": "Box"}]}, "design": {
+    "parameters": [param(i, i, v, f"{v}[mm]", {"value": "S1"}) for i, v in (("h20", 20), ("t2", 2), ("w25", 2.5), ("one", 1), ("w3", 3), ("w6", 6))] + [deg("a118", 118), deg("a90", 90)],
+    "sketches": [{"id": "s1", "owner": "S1", "plane": {"resolved": XY}}, {"id": "s2", "owner": "S2", "plane": {"resolved": {**XY, "origin": at(0, 0, 2)}}}],
+    "sketch_entities": [curve(f"r{i}", "line", {"start": uv(*rect[i]), "end": uv(*rect[(i + 1) % 4])}) for i in range(4)] + [
+        of("k", "s2", "circle", {"center": uv(32, 15), "radius": 4}), of("q1", "s2", "point", uv(8, 15)), of("q2", "s2", "point", uv(32, 15), roles=[{"of": "k"}])],
+    "sketch_constraints": [], "features": features,
+    "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in features]}}]}}
+low, high = (Align.CENTER, Align.CENTER, Align.MIN), (Align.CENTER, Align.CENTER, Align.MAX)
+box = Box(40, 30, 20, align=corner) - Pos(2, 2, 2) * Box(36, 26, 18, align=corner)
+for x in (8, 32):
+    box -= Pos(x, 15, 1) * Cylinder(1.25, 1, align=low)
+    box -= Pos(x, 15, 1) * Cone(0, 1.25, 1.25 / math.tan(math.radians(59)), align=high)
+box = box - Pos(20, 8, 0) * Cylinder(1.5, 2, align=low) - Pos(20, 8, 1) * Cylinder(3, 1, align=low) - Pos(20, 22, 0) * Cylinder(1.5, 2, align=low)
+box -= Pos(20, 22, 0) * Cone(3, 1, 2, align=low)
+export_step(box, path)
+files2, designs2 = fi.convert(kernel, doc2, open(path, "rb").read(), "Box")
+hollow = {"src": files2["box"], "steps": designs2[0].steps, "result": designs2[0].result}
+print(json.dumps({"box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))

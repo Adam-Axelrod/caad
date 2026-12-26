@@ -447,11 +447,40 @@ with BuildPart() as p:
     check(g.value === 4 && g.dir.join() === "0,-1,0" && g.signed, "plane: along the base's normal", g);
     let hole = arrows("hole", { kind: "CounterBoreHole", locations: "*points(sk1)", radius: "2", counter_bore_radius: "4", counter_bore_depth: "3" });
     check(hole.map((h) => h.field).join() === "radius,counter_bore_radius,counter_bore_depth" && hole[0].at.join() === "10,10,0" && hole[2].dir[2] === -1, "hole: its radii and depths at the first point", hole);
+    [g] = grips(2, "shell", { openings: "p.faces().sort_by(Axis.Z)[-1]", thickness: "2" });
+    check(g.field === "thickness" && g.value === 2 && g.at[2] === 10 && Math.abs(Math.abs(g.dir[1]) - 1) < 1e-6 && (g.at[1] - 10) * g.dir[1] < 0, "shell: from an open face's edge into the part", g);
     for (const [kind, field] of [["fillet", "radius"], ["chamfer", "length"]]) {
       [g] = grips(2, kind, { objects: "p.edges().filter_by(Axis.Z)[0]", [field]: "2" });
       const away = (g.at[0] - 20) * g.dir[0] + (g.at[1] - 10) * g.dir[1];
       check(g.field === field && g.at[2] === 5 && Math.abs(Math.hypot(...g.dir.slice(0, 2)) - 1) < 1e-4 && Math.abs(g.dir[0] ** 2 - 0.5) < 1e-4 && away > 0, `${kind}: from the middle of the edge, out of the part between its faces`, g);
     }
+  });
+
+  test("shell: hollows the part out from the picked faces, also where build123d's offset does nothing", () => {
+    const box = (r) => `from build123d import *\n\nwith BuildPart() as box:\n    Box(80, 50, 30)\n${r ? `    fillet(box.edges().filter_by(Axis.Z), radius=${r})\n` : ""}`;
+    const top = "box.faces().sort_by(Axis.Z)[-1]", side = "box.faces().sort_by(Axis.X)[-1]";
+    const ins = call("insert_feature", box(0), null, "shell", { openings: top, thickness: "2" });
+    check(ins.src.includes("from caad import shell\n") && ins.src.endsWith(`    shell(${top}, thickness=2)\n`) && features(ins.src)[1].label === "Shell 2 mm", "written with its import", ins.src);
+    check(Math.abs(vol(ins.src) - (80 * 50 * 30 - 76 * 46 * 28)) < 1e-6, "a 2 mm wall, open at the top");
+    const rounded = (r, w) => (80 * 50 - (4 - Math.PI) * r * r) * 30 - (76 * 46 - (4 - Math.PI) * Math.max(0, r - w) ** 2) * 28;
+    const add = (r, args) => box(r).replace("import *\n", "import *\nfrom caad import shell\n") + `    shell(${args})\n`;
+    check(Math.abs(vol(add(5, `${top}, thickness=2`)) - rounded(5, 2)) < 1e-3, "rounded corners keep their wall");
+    check(Math.abs(vol(add(2, `${top}, thickness=2`)) - rounded(2, 2)) < 12, "a radius equal to the wall (to a thousandth of a mm)");
+    check(Math.abs(vol(add(5, `[${top}, ${side}], thickness=2`)) - 19444.51) < 0.1, "an open side between rounded edges");
+    check(Math.abs(vol(add(0, "thickness=2")) - (80 * 50 * 30 - 76 * 46 * 26)) < 1e-6, "no open face: closed");
+    check(Math.abs(vol(add(0, `${top}, thickness=2, outside=True`)) - (84 * 54 * 32 - 80 * 50 * 30)) < 1e-6, "the wall on the outside");
+    const bad = call("run", add(0, `${top}, thickness=30`), "box.py");
+    check(!bad.ok && /can't be hollowed out/.test(bad.error.message), "too thick: an error, not the part unchanged", bad.error);
+  });
+
+  test("a drilled hole: a pointed bottom; a hole's type changes to it and back", () => {
+    const src = "from build123d import *\n\nwith BuildPart() as box:\n    Box(40, 30, 20)\n    with Locations((0, 0, 10)):\n        Hole(radius=2, depth=5)\n";
+    const flat = Math.PI * 4 * 5, tip = (Math.PI * 4 * (2 / Math.tan((59 * Math.PI) / 180))) / 3;
+    const drilled = patch(src, 1, { kind: "drilled_hole" });
+    check(drilled.includes("from caad import drilled_hole\n") && drilled.includes("        drilled_hole(radius=2, depth=5)\n"), "written with its import", drilled);
+    check(Math.abs(vol(drilled) - (24000 - flat - tip)) < 1e-3 && features(drilled)[1].label.startsWith("Drilled hole r = 2 mm"), "the point goes deeper", [vol(drilled), 24000 - flat - tip, vol(src), 24000 - flat]);
+    const back = patch(drilled, 1, { kind: "Hole" });
+    check(back.includes("        Hole(radius=2, depth=5)\n") && Math.abs(vol(back) - (24000 - flat)) < 1e-3, "and back", back);
   });
 
   test("extruding the part's own faces: added, cut and intersected; labelled face or faces", () => {

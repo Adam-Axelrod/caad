@@ -100,7 +100,7 @@ The baseline for every part you make or change.
 
 **Build in a sensible order**, so later features survive changes to earlier ones:
 1. The main body: a fully constrained sketch extruded or revolved (or a primitive for a plain block).
-2. Features that add or remove material: bosses, pockets, cut-outs, shells (`offset`).
+2. Features that add or remove material: bosses, pockets, cut-outs, shells (`shell`).
 3. Holes.
 4. Fillets and chamfers last: they depend on edges every earlier feature can change.
 5. Cosmetics (text, artwork) at the very end.
@@ -292,11 +292,12 @@ with BuildPart() as handle:
 
 ```python
 from build123d import *
+from caad import shell
 
 with BuildPart() as cup:
     Cylinder(radius=30, height=40, align=(Align.CENTER, Align.CENTER, Align.MIN))
 
-    offset(amount=-2, openings=cup.faces().sort_by(Axis.Z)[-1])   # shell: 2 mm wall, open top
+    shell(cup.faces().sort_by(Axis.Z)[-1], thickness=2)           # 2 mm wall, open top
 
     fillet(cup.edges().group_by(Axis.Z)[0], radius=1)             # round the bottom outside edge
 
@@ -304,9 +305,9 @@ with BuildPart() as cup:
 ```
 
 - `fillet(edges, radius)`, `chamfer(edges, length, length2=None)`. A too-large radius fails with "Failed creating a fillet" — use a smaller value; `part.part.max_fillet(edges)` gives the limit.
-- `offset(amount=-t, openings=face_or_faces)` makes a shell with wall thickness `t`.
+- A shell: `shell(faces_to_open, thickness=t)` (`from caad import shell`; no faces: closed, `outside=True`: the wall around the part as it was). build123d's own `offset(amount=-t, openings=face_or_faces)` does the same for simple shapes, but leaves the part **unchanged without an error** when an open face runs smoothly into a rounded edge, and fails when a rounded edge's radius equals `t`.
 - `mirror(about=Plane.YZ)` mirrors everything in the builder; `split(bisect_by=Plane.XZ)` keeps one side.
-- Holes on a face or point (they cut downwards along the location's −Z): `Hole(radius, depth=None)`, `CounterBoreHole(radius, counter_bore_radius, counter_bore_depth)`, `CounterSinkHole(radius, counter_sink_radius)`.
+- Holes on a face or point (they cut downwards along the location's −Z): `Hole(radius, depth=None)`, `CounterBoreHole(radius, counter_bore_radius, counter_bore_depth)`, `CounterSinkHole(radius, counter_sink_radius)`, and with a drill's pointed bottom `drilled_hole(radius, depth, tip_angle=118)` (`from caad import drilled_hole`; `depth` is without the point).
 
 ## Selectors
 

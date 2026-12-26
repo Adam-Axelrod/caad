@@ -803,7 +803,8 @@ async function openDialog(src: string, index: number, preset?: Record<string, st
 
 /**
  * A new feature at the rollback bar, in its dialog. An extrude uses the faces selected in the view, else the latest
- * sketch before the bar (preferring one nothing uses yet); fillets and chamfers the selected edges, in their part;
+ * sketch before the bar (preferring one nothing uses yet); fillets and chamfers the selected edges, a shell the selected
+ * faces, in their part;
  * a mirror is about the selected flat face, in its part (docs/08).
  */
 async function addFeature(kind: AddKind) {
@@ -841,6 +842,10 @@ async function addFeature(kind: AddKind) {
   } else if (kind === "plane") { // offset from the selected flat face, else from XY
     const face = selectedFlatFace();
     params = { base: face ? `Plane(${face})` : "Plane.XY", offset: "10" };
+  } else if (kind === "shell") {
+    const open = selected("face");
+    if (!open) { say("Select the faces to leave open in the view first (Shift+click for more)."); return; }
+    params = { openings: open, thickness: "2" };
   } else {
     const edges = selected("edge");
     if (!edges) { say(`Select the edges to ${kind} in the view first (Shift+click for more).`); return; }
@@ -1618,6 +1623,7 @@ const PART: [AddKind | "sketch", string, string | undefined, string][] = [
   ["hole", "Hole", "h", "Holes at the points of the latest sketch with points, in the selected face's part"],
   ["fillet", "Fillet", undefined, "Round the selected edges"],
   ["chamfer", "Chamfer", undefined, "Bevel the selected edges"],
+  ["shell", "Shell", undefined, "Hollow the part out, open at the selected faces"],
   ["plane", "Plane", "p", "A plane to sketch or mirror on: from the selected flat face, else from XY"],
   ["mirror", "Mirror", undefined, "Mirror a part so far, about the selected flat face or a plane"],
 ];
@@ -1752,6 +1758,7 @@ viewer.onContext = (pick, ev) => {
   menu(at, [{ header, items: pick.kind === "face" ? [
     { label: "Sketch on face", icon: "sketch", key: "s", disabled: !flat || !hasPart(), run: later(() => run("sketch")) },
     { label: "Extrude face", icon: "extrude", key: "e", disabled: !hasPart(), run: later(() => run("extrude")) },
+    { label: "Shell", icon: "shell", disabled: !hasPart(), run: later(() => run("shell")) },
     { label: "Plane from face", icon: "plane", key: "p", disabled: !flat || !hasPart(), run: later(() => run("plane")) },
     "-",
     { label: "View normal to", icon: "target", key: "n", disabled: !flat, run: () => viewer.viewNormalToFace(pick.index) },

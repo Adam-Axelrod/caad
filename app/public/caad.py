@@ -25,8 +25,8 @@ import math
 import sys
 import warnings
 
-__all__ = ["Constrained", "assembly", "axis", "color", "fastened", "flip", "onto", "place", "placements", "planar", "points",
-           "regions", "revolute", "slider", "step_body"]
+__all__ = ["Constrained", "assembly", "axis", "color", "drilled_hole", "edges_of", "fastened", "flip", "onto", "place", "placements", "planar",
+           "plane_on", "plane_through", "points", "regions", "revolute", "shell", "slider", "step_body"]
 
 TOLERANCE = 1e-3  # stored geometry is rounded to 0.001 mm
 solves = []  # per solved sketch: {"line", "dof", "solver", "message"}; CAAD shows it in the timeline
@@ -697,7 +697,7 @@ def points(sketch, reverse=False, far=None):
         locations = [loc * Location((0, 0, 0), (180, 0, 0)) for loc in locations]
     if far is None:
         return locations
-    shape = getattr(far, "part", far)
+    shape = getattr(far, "_obj", None) or getattr(far, "part", far)  # a builder's part as it is now, also in its own block
     out = []
     for loc in locations:
         plane = Plane(loc)
@@ -736,6 +736,79 @@ def plane_through(sketch, line):
     a = axis(sketch, line)
     return Plane(a.position, x_dir=a.direction, z_dir=a.direction.cross(sketch.output_placements[0].to_plane().z_dir
                  if hasattr(sketch.output_placements[0], "to_plane") else Plane(sketch.output_placements[0]).z_dir))
+
+
+def shell(openings=None, *, thickness, outside=False):
+    """Hollow the part out to a wall of `thickness`, open at the faces given: `shell(box.faces().sort_by(Axis.Z)[-1],
+    thickness=2)`. Without faces it is closed all round. The wall goes inwards; `outside=True` puts it around the part
+    as it was. Unlike build123d's offset() it also works when an open face runs smoothly into a rounded edge or a
+    rounded edge's radius is the wall's thickness, and it says so when it can't be done."""
+    from build123d import BuildPart, Face, GeomType, Kind, Mode, Part, Solid, insert
+    context = BuildPart._get_context()
+    if context is None or context._obj is None:
+        raise ValueError("shell() hollows out the part so far: use it in a part's block, after what makes the part.")
+    if thickness <= 0:
+        raise ValueError("The wall's thickness must be more than 0 (outside=True puts it on the outside).")
+    faces = [] if openings is None else [openings] if isinstance(openings, Face) else list(openings)
+    solids = list(context._obj.solids())
+    if any(not any(f.is_same(g) for s in solids for g in s.faces()) for f in faces):
+        raise ValueError("A face to open isn't one of the part's faces.")
+
+    def offset(solid, opened, by):  # OpenCascade's; None when it fails or leaves the solid as it was
+        try:
+            made = solid.offset_3d(opened, by, kind=Kind.INTERSECTION).fix()
+        except Exception:  # noqa: BLE001 - OpenCascade raises many kinds
+            return None
+        return made if made.is_valid and made.volume > 0 and abs(made.volume - solid.volume) > 1e-6 else None
+
+    def hollow(solid):
+        opened = [f for f in faces if any(f.is_same(g) for g in solid.faces())]
+        if faces and not opened:
+            return solid  # another body of the part
+        whole = offset(solid, opened, thickness if outside else -thickness) if opened else None
+        if whole is not None:
+            return whole
+        if outside:
+            grown = None if opened else offset(solid, [], thickness)
+            return grown.cut(solid) if grown is not None else None
+        for nudge in (0, 1e-3, -1e-3):  # mm: a radius equal to the wall leaves an edge without size
+            room = offset(solid, [], -(thickness + nudge))
+            if room is None or room.volume >= solid.volume:
+                continue
+            for f in opened:  # the room inside, on through each open face
+                if f.geom_type != GeomType.PLANE:
+                    return None
+                n = f.normal_at()
+                ends = [g for g in room.faces() if g.geom_type == GeomType.PLANE and g.normal_at().dot(n) > 1 - 1e-6
+                        and abs((g.center() - f.center()).dot(n) + thickness + nudge) < 1e-4]
+                if not ends:
+                    return None
+                for g in ends:
+                    room = room.fuse(Solid.extrude(g, n * (thickness + nudge)))
+            return solid.cut(room)
+        return None
+
+    made = [hollow(s) for s in solids]
+    if any(m is None for m in made):
+        raise ValueError(f"The part can't be hollowed out with a wall of {thickness:g} mm: try a thinner wall, or shell before rounding edges.")
+    out = Part([q for m in made for q in m.solids()])
+    insert(out, mode=Mode.REPLACE)
+    return out
+
+
+def drilled_hole(radius, depth=None, tip_angle=118):
+    """A hole as a drill leaves it, with a pointed bottom: `with Locations(*points(sk1)): drilled_hole(radius=1.25,
+    depth=10)`. `depth` is that of the full-width part; the point goes deeper. No depth: through all."""
+    from build123d import BuildPart, Hole, Mode, Plane, Solid, insert
+    if BuildPart._get_context() is None:
+        raise ValueError("drilled_hole() cuts into the part so far: use it in a part's block.")
+    if depth is None:
+        return Hole(radius)
+    if not 0 < tip_angle < 180:
+        raise ValueError("The tip's angle must be between 0° and 180°.")
+    down = lambda z: Plane((0, 0, -z), z_dir=(0, 0, -1))  # noqa: E731
+    tip = Solid.make_cone(radius, 0, radius / math.tan(math.radians(tip_angle / 2)), down(depth))
+    return insert(Solid.make_cylinder(radius, depth, down(0)).fuse(tip), mode=Mode.SUBTRACT)
 
 
 def edges_of(part, sketch, *curves):

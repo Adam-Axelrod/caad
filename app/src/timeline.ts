@@ -10,7 +10,7 @@ import { esc } from "./ui";
 const DOUBLE_CLICK_MS = 200;
 let clickTimer = 0;
 
-export type AddKind = "plane" | "extrude" | "revolve" | "hole" | "fillet" | "chamfer" | "mirror";
+export type AddKind = "plane" | "extrude" | "revolve" | "hole" | "fillet" | "chamfer" | "shell" | "mirror";
 
 export type TimelineHandlers = {
   rollback: (upto: number | null) => void;

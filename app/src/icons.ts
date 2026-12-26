@@ -24,6 +24,7 @@ const ICONS = {
   hole: own('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
   fillet: own('<path d="M4 20V10a6 6 0 0 1 6-6h10"/>'),
   chamfer: own('<path d="M4 20v-9l7-7h9"/>'),
+  shell: own('<path d="M4 5v14h16V5h-4v10H8V5z"/>'),
   plane: own('<path d="M3 17l5-10h13l-5 10z"/>'),
   mirror: own('<path d="M12 3v18" stroke-dasharray="2 2"/><path d="M9 7L4 17h5z"/><path d="M15 7l5 10h-5z"/>'),
   box: own('<path d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path d="M4 8l8 4 8-4M12 12v8"/>'),
