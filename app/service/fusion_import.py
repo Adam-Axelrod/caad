@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
 TOL = 1e-3  # mm: decoded geometry against the constraints
@@ -22,6 +23,10 @@ BIGGEST = 45e6  # bytes: GitHub refuses files over 100 MB, and warns from 50
 MOVING, STILL = 40, 12  # parts an inserted component may be for its joint to be written, when it moves and when it's rigid
 NEAREST = 80  # edges and faces tried for a joint, nearest first
 OPS = {"join": None, "cut": "Mode.SUBTRACT", "intersect": "Mode.INTERSECT"}
+
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tryout import Tryout  # noqa: E402
 
 
 class Unsupported(Exception):
@@ -227,6 +232,19 @@ def picks(ref):
     raise Unsupported("its selection couldn't be read")
 
 
+def axis_of(v):
+    """{origin, direction} of an axis: as decoded, else that of the round face or straight edge it is given by; or None."""
+    r = v.get("resolved")
+    for q in v.get("inputs") or [] if not r else []:
+        for p in picks((q.get("reference") or {}).get("value")) if (q.get("reference") or {}).get("kind") == "picks" else []:
+            w = p.get("witness") or {}
+            if (w.get("surface") or {}).get("axis"):
+                r = {"origin": w["surface"]["origin"], "direction": w["surface"]["axis"]}
+            elif w.get("point") and w.get("direction") and len(w.get("endpoints") or []) == 2:
+                r = {"origin": w["point"], "direction": w["direction"]}
+    return r
+
+
 def plain_value(v):
     """A decoded option without its wrapping."""
     if isinstance(v, dict):
@@ -304,6 +322,66 @@ def births(doc, scope):
     return out
 
 
+class Past:
+    """The faces of a component's bodies as they were at a step. The file keeps them for every step, as changes back
+    from the finished bodies."""
+
+    def __init__(self, doc, scope):
+        self.now = doc["geometry"]
+        self.index = {}
+        self.evals = {e["id"]: e["content"] for e in doc["design"].get("evaluations") or []}
+        after = {}
+        for e in doc["design"].get("evaluations") or []:
+            of = e.get("of") or {}
+            v = of.get("value") if of.get("kind") == "state" else None
+            if isinstance(v, dict) and v.get("kind") == "after" and (v.get("value") or {}).get("kind") == "feature" and e.get("scope") == scope:
+                after[v["value"]["value"]] = e["id"]
+        self.after, self.before, last = after, {}, None
+        for c in doc["design"].get("containers") or []:
+            for m in c["value"].get("members") or [] if c["value"].get("kind") == "timeline" else []:
+                self.before[m.get("value")] = last
+                last = after.get(m.get("value"), last)
+
+    def table(self, at, kind):
+        """(the records of a kind in one evaluation, or in the finished bodies; the ids it takes away)."""
+        if (at, kind) not in self.index:
+            delta = (self.evals[at].get("delta") or {}) if at else {}
+            rows = (delta.get("records") or {}).get(kind) if at else self.now.get(kind)
+            self.index[at, kind] = {x["id"]: x for x in rows or []}, {x["value"] for x in delta.get("removed") or []}
+        return self.index[at, kind]
+
+    def find(self, kind, i, at):
+        seen = set()
+        while at in self.evals and at not in seen:
+            seen.add(at)
+            rows, gone = self.table(at, kind)
+            if i in rows:
+                return rows[i]
+            if i in gone:
+                return None
+            base = self.evals[at].get("base") or {}
+            at = base.get("value") if base.get("kind") == "evaluation" else None
+        return self.table(None, kind)[0].get(i)
+
+    def face(self, i, step, at=None):
+        """(its body, the corners of its outline) as the step found it, or None. `at`: the reference's own moment."""
+        v = (at or {}).get("value") if (at or {}).get("kind") == "pinned" else None
+        start = self.after.get((v.get("value") or {}).get("value")) if isinstance(v, dict) and v.get("kind") == "after" else self.before.get(step)
+        get = lambda kind, k: self.find(kind, k, start) or {}
+        f = get("faces", i)
+        if not f:
+            return None
+        corners = {}
+        for loop in (f.get("loops") or {}).get("loops") or []:
+            for c in (get("loops", loop).get("boundary") or {}).get("coedges") or []:
+                ends = get("edges", get("coedges", c).get("edge")).get("ends") or {}
+                for k in (ends.get("start"), ends.get("end")):
+                    p = get("points", get("vertices", k).get("point")).get("position")
+                    if p:
+                        corners[k] = xyz(p)
+        return get("regions", get("shells", f.get("shell")).get("region")).get("body"), list(corners.values())
+
+
 UNIT = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
 
 
@@ -352,6 +430,7 @@ class Design:
         self.now = None  # the step being written: its feature id
         self.made = {}  # feature id -> [(part, block, chunk)] it wrote
         self.born = births(doc, scope)  # feature id -> the bodies it made
+        self.past, self.flats = Past(doc, scope), (None, [], [])
         self.kinds = {k: self.features[f]["definition"]["operation"]["kind"] for f, ks in self.born.items() for k in ks if f in self.features}
         self.stale = False  # code was written that isn't built yet
         self.placed = {}  # occurrence id -> [(part, transform)]
@@ -360,6 +439,7 @@ class Design:
         self.shapes_only = []  # bodies whose steps didn't come across: a STEP file of what they are at the end
         self.gone = set()  # bodies a step removed or used up: the file can still have them
         self.hidden = {k for k, b in bodies.items() if b.get("visible") is False}  # by the user, or because a step used them up
+        self.tryout, self.spent = None, 0.0  # where risky steps are built first; the seconds building took so far
         self.rolled = set()  # steps after the timeline marker
         for c in doc["design"].get("containers") or []:
             stop = c["value"].get("rollback") or {}
@@ -418,7 +498,9 @@ class Design:
 
     def run(self):
         """Build what's written so far; the kernel's result."""
+        began = time.monotonic()
         r = self.kernel.run(self.source(), f"designs/{self.name}.py", view=False)
+        self.spent += time.monotonic() - began
         if not r["ok"]:
             raise Unsupported(f"CAAD couldn't build it ({r['error']['message'][:200]})")
         self.stale = False
@@ -426,6 +508,18 @@ class Design:
 
     def shapes(self):
         return dict(self.kernel._current["parts"])
+
+    def survives(self):
+        """Build a step that rounds edges or hollows a body in another process first (see tryout.py)."""
+        kind = self.features[self.now]["definition"]["operation"]["kind"] if self.now in self.features else None
+        if kind not in ("fillet", "chamfer", "shell") or not self.tryout:
+            return
+        limit = 60 + 2 * self.spent  # it builds from the start
+        said = self.tryout.ask(self.source(), f"designs/{self.name}.py", self.base | self.imports, limit)
+        if said == "crash":
+            raise Unsupported("OpenCascade crashes on it")
+        if said == "slow":
+            raise Unsupported(f"OpenCascade didn't finish it in {limit:.0f} seconds")
 
     def attempt(self, what, later=False):
         """Run `what`, and build; undo what it wrote when it fails. later=True: what it writes can't fail, so build with a later step."""
@@ -439,6 +533,7 @@ class Design:
             if later or self.blocks == blocks:
                 self.stale = self.stale or self.blocks != blocks
             elif self.blocks:
+                self.survives()
                 self.run()
         except Exception:
             self.blocks, self.parts, self.sk, self.used, self.mated, self.gone = blocks, parts, sk, used, mated, gone
@@ -583,7 +678,7 @@ class Design:
         """Remember a construction plane at an offset, for the sketches on it. True when it is one."""
         from build123d import Vector
         e = v.get("element") or {}
-        at = e.get("value") or {}
+        at = e.get("value") if isinstance(e.get("value"), dict) else {}
         inputs = at.get("inputs") or []
         if e.get("kind") != "plane" or len(inputs) != 1 or not at.get("resolved") or (inputs[0].get("value") or {}).get("kind") != "length" \
                 or ((inputs[0].get("role") or {}).get("relation") or {}).get("kind") != "offset":
@@ -1170,14 +1265,21 @@ class Design:
         import caad
         got = picks(ref)
         if got and all(p["target"]["kind"] == "native" and (p.get("witness") or {}).get("surface") for p in got):
-            return self.face_profile(got)
+            return self.face_profile(got, ref.get("at"))
         if len(got) == 1 and got[0]["target"]["kind"] == "native":  # a profile cadmpeg couldn't tell: plain when its sketch has only one area
             within = (got[0]["target"].get("value") or {}).get("within") or {}
             sk = self.sk.get(within.get("value")) if within.get("kind") == "sketch" else None
-            if sk and len(caad._sketch_areas(self.kernel._current["ns"][sk["name"]])) == 1:
+            if sk and len(areas := caad._sketch_areas(self.kernel._current["ns"][sk["name"]])) == 1:
+                if self.kernel._current["ns"][sk["name"]].sketch is None:  # closed only where its lines cross
+                    cur = self.kernel._current
+                    return sk, f"regions({sk['name']}, {self.kernel._region_codes(cur['src'], None, cur['ns'], cur['ns'][sk['name']], areas, sk['name'])[0]})"
                 return sk, f"{sk['name']}.sketch"
             if sk:
                 raise Unclear(sk)
+        elif got and all(p["target"]["kind"] == "native" for p in got):  # several of them, or some of them known
+            within = {w.get("value") for p in got if (w := (p["target"].get("value") or {}).get("within") or {}).get("kind") == "sketch"}
+            if len(within) == 1 and next(iter(within)) in self.sk:
+                raise Unclear(self.sk[within.pop()])
         if any(p["target"]["kind"] != "sketch_region" for p in got):
             raise Unsupported("its profile isn't a sketch region")
         ids = {p["target"]["value"]["sketch"] for p in got}
@@ -1198,15 +1300,15 @@ class Design:
         want = sum(f.area for f in faces)
         if abs(total - want) > max(1e-3 * want, 1e-3):
             raise Unsupported(f"its profile has an area of {want:.2f} mm² in Fusion and {total:.2f} here")
-        if len(chosen) == len(areas) == 1:
+        if len(chosen) == len(areas) == 1 and cur["ns"][sk["name"]].sketch is not None:
             return sk, f"{sk['name']}.sketch"
         return sk, f"regions({sk['name']}, {', '.join(chosen)})"
 
-    def face_profile(self, got):
+    def face_profile(self, got, at=None):
         """The same for faces of the model: no sketch, but a plane with the way the faces look."""
         from build123d import Plane, Vector
-        every = self.kernel._objs("face")
-        ix = sorted({self.flat_face(p) for p in got})
+        every = self.faces_now()[0]
+        ix = sorted({self.flat_face(p, at=at) for p in got})
         out = [every[i][0].normal_at() for i in ix]
         if any(n.dot(out[0]) < 1 - 1e-6 for n in out):
             raise Unsupported("its faces look different ways")
@@ -1214,10 +1316,12 @@ class Design:
         code = self.kernel.select("face", ix)["selectors"][0]["expr"]
         return {"name": None, "plane": Plane(every[ix[0]][0].center(), z_dir=out[0]), "turned": turned_}, code
 
-    def keys(self, shape, floor=0.02):
-        """The final bodies this solid (still) holds, by overlap."""
+    def keys(self, shape, floor=0.02, among=None):
+        """The final bodies (or those `among` them) this solid still holds, by overlap."""
         out = {}
         for k, f in self.finals.items():
+            if among is not None and k not in among:
+                continue
             v = overlap(shape, f)
             if v > floor * min(shape.volume, f.volume):
                 out[k] = v
@@ -1225,12 +1329,11 @@ class Design:
 
     def newborn(self, shape, among=None):
         """The bodies a new solid is: those this step made in Fusion, and the ones split off it later."""
-        near = self.keys(shape)
         mine = self.born.get(self.now)
         if not mine:
-            return set(near)
+            return set(self.keys(shape))
         mine = mine if among is None else among
-        return set(mine) | {k for k in near if self.kinds.get(k, "split") == "split"}
+        return set(mine) | set(self.keys(shape, among={k for k in self.finals if k not in mine and self.kinds.get(k, "split") == "split"}))
 
     def resolved(self, ref):
         return {r["value"] for p in picks(ref) for r in p.get("resolved") or [] if r["kind"] == "body"}
@@ -1344,6 +1447,18 @@ class Design:
             self.put(p, f"{tag}{code}{', mode=' + OPS[op] if OPS[op] else ''})")
 
     @staticmethod
+    def starts_at(v, plane):
+        """How far along the plane's normal the flat face is that an extrude starts at."""
+        from build123d import Vector
+        got = [(p.get("witness") or {}).get("surface") or {} for p in picks(v["faces"])]
+        if not got or any(q.get("kind") != "plane" or abs(abs(Vector(*xyz(q["normal"])).dot(plane.z_dir)) - 1) > 1e-6 for q in got):
+            raise Unsupported("it starts at a face that isn't parallel to its sketch")
+        far = [(Vector(*xyz(q["origin"])) - plane.origin).dot(plane.z_dir) for q in got]
+        if max(far) - min(far) > TOL:
+            raise Unsupported("it starts at faces at different heights")
+        return far[0]
+
+    @staticmethod
     def stop(end, plane):
         """How far along the plane's normal a side goes that ends at a flat face or plane square to it; None when it ends another way."""
         from build123d import Vector
@@ -1378,7 +1493,7 @@ class Design:
         hit = [] if op == "new_body" else self.targets(self.resolved(targets)) if targets.get("kind") == "selected" else list(self.parts)
         here = [now[p] for p in hit if p in now]
         wanted = self.born.get(self.now) or set() if op == "new_body" else {k for p in hit for k in self.parts[p]}
-        there = [self.finals[k] for k in wanted if k in self.finals]
+        there = [self.finals[k] for k in wanted if k in self.finals] or (list(self.finals.values()) if op == "new_body" and not wanted else [])
         if not there:
             raise Unsupported("its profile couldn't be read, and the finished bodies don't tell")
         chosen = []
@@ -1402,7 +1517,10 @@ class Design:
             return self.guessed(v, name, e.sketch)
         if (v.get("direction") or {}).get("kind") != "profile_normal":
             raise Unsupported("it isn't along its sketch's normal")
-        if v["origin"]["kind"] not in ("profile_plane", "offset"):
+        begin = None  # how far along the normal the face is that it starts at
+        if v["origin"]["kind"] == "faces":
+            begin = self.starts_at(v["origin"]["value"], sk["plane"])
+        elif v["origin"]["kind"] not in ("profile_plane", "offset"):
             raise Unsupported(f"it starts at {v['origin']['kind']}")
         draft, taper = v.get("draft") or {}, ""
         if draft:
@@ -1441,7 +1559,12 @@ class Design:
         notes, stop = [], self.stop(span["end"], sk["plane"])
         if stop is not None:
             notes.append(f"it ends at a face or plane in Fusion; here {num(abs(stop))} mm long")
-            span, sign = {**span, "end": {"kind": "amount", "value": {"kind": "literal", "value": stop}}}, 1
+            span, sign = {**span, "end": {"kind": "amount", "value": {"kind": "literal", "value": stop - (begin or 0)}}}, 1
+        if begin is not None:
+            if v["origin"]["value"].get("offset"):
+                begin += self.amount(v["origin"]["value"]["offset"], sign)[1]
+            notes.append(f"it starts at a face in Fusion; here {num(abs(begin))} mm from its sketch")
+            v = {**v, "origin": {"kind": "offset", "value": {"kind": "literal", "value": begin * sign}}}
         through = span["end"]["kind"] == "through_all" and span["start"]["kind"] == "at_origin"
         if span["end"]["kind"] != "amount" and not through:
             raise Unsupported(f"it ends at {span['end']['kind']}")
@@ -1483,7 +1606,7 @@ class Design:
     def axis(self, v, sk):
         """(code, build123d axis) of what a revolve or pattern turns about; the code's direction may be the opposite one."""
         from build123d import Axis, Vector
-        r = v.get("resolved")
+        r = axis_of(v)
         if not r:
             raise Unsupported("its axis couldn't be read")
         o, d = Vector(*xyz(r["origin"])), Vector(*xyz(r["direction"])).normalized()
@@ -1515,7 +1638,7 @@ class Design:
             raise Unsupported("it makes a surface")
         sk, profile = self.profile(v["profile"])
         about, ax = self.axis(v["axis"], sk)
-        same = ax.direction.dot(ax.direction.__class__(*xyz(v["axis"]["resolved"]["direction"]))) > 0
+        same = ax.direction.dot(ax.direction.__class__(*xyz(axis_of(v["axis"])["direction"]))) > 0
         span = v["span"]
         if span["kind"] == "symmetric":
             half, h = self.amount(span["amount"])
@@ -1565,16 +1688,36 @@ class Design:
                 self.parts.pop(t)
         self.parts[target[0]] |= self.born.get(self.now) or set()  # what a cut splits off is still this part
 
-    def flat_face(self, p, what="faces"):
-        """The number of the flat face a pick is, on the model as it is now."""
-        from build123d import GeomType, Vector, Vertex
+    def faces_now(self):
+        """The model's faces as they are now, and (number, centre, normal) of the flat ones."""
+        from build123d import GeomType
+        cur = self.kernel._current
+        if self.flats[0] is not cur:
+            every = self.kernel._objs("face")
+            self.flats = cur, every, [(i, f.center(), f.normal_at()) for i, (f, _, _) in enumerate(every) if f.geom_type == GeomType.PLANE]
+        return self.flats[1:]
+
+    def flat_face(self, p, what="faces", at=None):
+        """The number of the flat face a pick is, on the model as it is now. `at`: the moment its reference is of."""
+        from build123d import Vector, Vertex
         s = (p.get("witness") or {}).get("surface")
         if not s or s["kind"] != "plane":
             raise Unsupported(f"one of its {what} isn't flat")
         o, n = Vector(*xyz(s["origin"])), Vector(*xyz(s["normal"]))
-        every = self.kernel._objs("face")
-        level = [i for i, (f, _, _) in enumerate(every) if f.geom_type == GeomType.PLANE and abs(f.normal_at().dot(n)) > 1 - 1e-6 and abs((f.center() - o).dot(n)) < TOL]
-        near = [i for i in level if every[i][0].distance_to(Vertex(*o)) < TOL] or level  # the surface's own origin may be off the face
+        every, flats = self.faces_now()
+        level = [i for i, c, m in flats if abs(m.dot(n)) > 1 - 1e-6 and abs((c - o).dot(n)) < TOL]
+        near = level
+        if len(level) > 1:
+            was = next((w for r in p.get("resolved") or [] if r["kind"] == "face" and (w := self.past.face(r["value"], self.now, at))), None)
+            if was and was[1]:  # its outline, as Fusion had it
+                corners = [Vertex(*c) for c in was[1]]
+                near = [i for i in level if all(every[i][0].distance_to(c) < TOL for c in corners)]
+                same = [i for i in near if len(own := every[i][0].vertices()) == len(corners) and all(min(math.dist(tuple(q), c) for c in was[1]) < TOL for q in own)]
+                near = same or near
+                mine = [i for i in near if was[0] in self.parts.get(every[i][1], ())]
+                near = mine or near
+            if not was or len(near) != 1:  # the surface's own origin may be off the face
+                near = [i for i in near or level if every[i][0].distance_to(Vertex(*o)) < TOL] or near or level
         if len(near) != 1:
             raise Unsupported(f"{len(near) or 'none'} of the faces here match one of its {what}")
         return near[0]
@@ -1587,7 +1730,7 @@ class Design:
             raise Unsupported("some walls have a thickness of their own")
         removed = (v.get("removed") or {}).get("picks") or {}
         chosen = (removed.get("value") or {}).get("resolved") if removed.get("kind") == "rule" else None
-        found, every = {}, self.kernel._objs("face")
+        found, every = {}, self.faces_now()[0]
         for p in chosen or (picks(v["removed"]) if removed else []):
             i = self.flat_face(p, "open faces")
             found.setdefault(every[i][1], []).append(i)
@@ -1833,7 +1976,7 @@ class Design:
         if kind == "circular":
             about, ax = self.axis(layout["axis"], None)
             n, count, d, size, both = self.run_of(layout["angular"], turn=True)
-            if ax.direction.dot(ax.direction.__class__(*xyz(layout["axis"]["resolved"]["direction"]))) < 0:
+            if ax.direction.dot(ax.direction.__class__(*xyz(axis_of(layout["axis"])["direction"]))) < 0:
                 d, size = -d, self.minus(size) if abs(abs(d) - 360) > 1e-6 else size
             args = f"{about}, count={count}" + (f", angle={size}" if abs(abs(d) - 360) > 1e-6 or not re.fullmatch(r"-?[\d.]+", size) else "") + (", both=True" if both else "")
             skipped = [i[0] for i in skip]
@@ -2304,6 +2447,8 @@ class Design:
             self.removed(v, f["name"])
         elif kind == "native" and v.get("kind") in ("f3d:Position", "f3d:Snapshot"):
             return  # a captured position: the parts are placed where they ended up
+        elif kind == "native" and v.get("kind") == "f3d:Canvas":
+            self.notes.append(f"{f['name']}: a picture to draw over, not imported")
         elif kind == "datum":
             if self.datum(v):
                 return
@@ -2367,6 +2512,10 @@ class Design:
                     self.parts.pop(p)
                     self.stale = True
             whole = {b for f in self.features.values() if f["definition"]["operation"]["kind"] == "stored" for b in f["definition"]["operation"]["value"].get("bodies") or []}
+            built = self.shapes() if self.built() else {}
+            for p in self.parts:  # only sketches: the body it was to be didn't come across
+                if p not in built and not self.stale:
+                    self.parts[p] = set()
             for k in self.left_over():
                 if k in self.hidden or k in whole:  # a base feature that couldn't be brought in: too big
                     continue
@@ -2437,8 +2586,10 @@ class Design:
             for k in mine[:1]:
                 f = self.finals[k]
                 a, b = shape.bounding_box(), f.bounding_box()
-                same = abs(shape.volume - f.volume) < MATCH * f.volume and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
-                out.append((part, shape.volume, f.volume, same and overlap(shape, f) > (1 - MATCH) * f.volume))
+                same = abs(shape.volume - f.volume) < MATCH * f.volume and abs(shape.area - f.area) < 2 * MATCH * f.area and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
+                out.append((part, shape.volume, f.volume, same and (alike(shape, f) or overlap(shape, f) > (1 - MATCH) * f.volume)))
+            if shape is None:
+                out += [(part, 0.0, self.finals[k].volume, False) for k in held if k in self.finals and k not in self.gone]
         out += [(self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False) for k in self.left_over() if k not in self.hidden]
         return out
 
@@ -2486,6 +2637,13 @@ def same_solid(a, b):
         return False
     (va, sa, ca), (vb, sb, cb) = measures(a), measures(b)
     return abs(va - vb) < 1e-6 * vb and abs(sa - sb) < 1e-6 * sb and (ca - cb).length < 1e-4
+
+
+def alike(a, b):
+    """The same volume, area and centre to a part in ten thousand: surer than an overlap, which can take OpenCascade minutes for
+    two complex solids that nearly coincide."""
+    (va, sa, ca), (vb, sb, cb) = measures(a), measures(b)
+    return abs(va - vb) < 1e-4 * vb and abs(sa - sb) < 1e-4 * sb and (ca - cb).length < 1e-3
 
 
 def touching(a, b):
@@ -2560,10 +2718,13 @@ def convert(kernel, doc, step, name, linked=()):
             kept[key] = read(path)
         return copy.copy(kept[key])
     build123d.import_step = import_step
+    project = Project(linked)
     try:
-        return converted(kernel, doc, step, name, Project(linked))
+        return converted(kernel, doc, step, name, project)
     finally:
         build123d.import_step = read
+        if project.tryout:
+            project.tryout.close()
 
 
 class Project:
@@ -2573,6 +2734,7 @@ class Project:
         self.files, self.imports, self.taken, self.designs = {}, {}, set(), []
         self.linked = {plain(os.path.splitext(os.path.basename(p))[0]): p for p in linked}
         self.read = {}  # path -> its design, None while it is being read
+        self.tryout = Tryout() if hasattr(os, "fork") else None
 
 
 def plain(name):
@@ -2581,6 +2743,7 @@ def plain(name):
 
 
 def converted(kernel, doc, step, name, project):
+    doc = {**doc, "geometry": {**doc["geometry"], "bodies": [b for b in doc["geometry"]["bodies"] if not b["id"].startswith("f3d:tspline:")]}}  # a form's own control shape
     solid = read_bodies(step, doc)
     bodies = [b for b in doc["geometry"]["bodies"] if b["kind"] == "solid"]
     products = {p["id"]: p for p in doc["model"]["product_definitions"]}
@@ -2623,6 +2786,7 @@ def converted(kernel, doc, step, name, project):
         d = done[s] = Design(kernel, doc, s, own, {k: solid[k] for k in mine}, mine, done)
         d.base = {f"designs/{n}.py": src for n, src in files.items()} | imports | {"pyproject.toml": "[tool.caad]\nformat = 1\n"}
         kernel.set_project(d.base)
+        d.tryout = project.tryout
         d.write(timelines[s])
         d.result = d.compare()
         files[own] = d.source()

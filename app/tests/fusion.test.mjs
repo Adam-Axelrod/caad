@@ -66,5 +66,12 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.match(away.report, /Not brought in: 1 hidden body,/);
   assert.deepEqual(away.result.map((r) => r[3]), [true, true, true], away.report);
   assert.deepEqual(out.apart, [0, 5], "a moved copy of a shape has its own box");
+  assert.deepEqual(out.tried, ["ok", "crash", "slow", "ok"], "a step that crashes OpenCascade doesn't take the import along");
+  const level = out.level;
+  assert.deepEqual(level.steps.filter((s) => s[1] === "missing"), [], level.report);
+  assert.match(level.report, /Cap: it starts at a face in Fusion; here 15 mm from its sketch/);
+  assert.match(level.src, /revolve\(.*Axis\(\(10, 10, 0\), \(0, 0, 1\)\)/, "about the axis of a round face");
+  assert.match(level.src, /extrude\(regions\(sk\d, \[.*\]\), amount=5\)|extrude\(sk5\.sketch/, "an area closed where lines cross");
+  assert.deepEqual(level.result.map((r) => r[3]), [true, true, true], level.report);
   assert.equal(Math.round(out.wider[0]), 60, "changing the parameter changes the part");
 });

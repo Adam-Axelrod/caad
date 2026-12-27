@@ -41,7 +41,7 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
 | Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
 | Thin extrude | `extrude(wall(<regions>, thickness), …)` |
-| Extrude of a face, tapered, symmetric, or to a parallel face or plane | `extrude(<face>, …)`, `taper=`, `both=True`, and a fixed length (reported) |
+| Extrude of a face, tapered, symmetric, or from or to a parallel face or plane | `extrude(<face>, …)`, `taper=`, `both=True`, and fixed lengths (reported) |
 | Base feature: bodies without a timeline (a bought part) | A STEP file in `imports/` and one part that inserts it, up to 45 MB |
 | Component made inside the design | Its bodies are parts, put where the assembly has it. Used more than once: a part for each |
 | Linked design | A design of its own, inserted. From the `.f3z`, or from files given with it, found by Fusion's name |
@@ -49,7 +49,9 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.
 
-Which bodies a step made, and which one a combine used up, comes from the bodies the file keeps after every step.
+Which bodies a step made, and which one a combine used up, comes from the bodies the file keeps after every step. So does which face a step uses (`Past`): a pick gives only the face's plane and an id, the id leads to its outline and its body as they were then, and that tells it from other faces at the same height.
+
+A fillet, chamfer or shell is built in another process first (`service/tryout.py`): on some shapes OpenCascade crashes or never comes back. Then the step is reported as missing.
 
 ## Following size changes
 
@@ -84,5 +86,6 @@ A mate in CAAD is between geometry of two parts; a Fusion joint is between two f
 - Steps: offset faces; cut and paste; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, loft, thread; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
 - Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Holes: threads, slots, "to" a face, and the pointed bottom of a blind counterbore or countersink. Shells: walls both ways or of several thicknesses, open faces that aren't flat.
+- A line that joins two holes of an area leaves a slit of no width; the report calls such a part different.
 - Splines and text in sketches; the distance between concentric arcs.
 - Import from the page (Files). Now it is a command, for the person or their agent.

@@ -202,8 +202,52 @@ twin = Pos(50, 0, 5) * Box(10, 20, 5, align=corner) - Pos(50, 0, 5) * Box(4, 4, 
 export_step(Compound(children=[Solid.make_box(20, 10, 5), twin.solid(), Solid.make_cylinder(3, 8, Plane((0, 80, 0))), Solid.make_box(2, 2, 2, Plane((90, 90, 0)))]), path)
 files5, designs5 = fi.convert(kernel, doc5, open(path, "rb").read(), "Blocks")
 away = {"src": files5["blocks"], "steps": designs5[0].steps, "result": designs5[0].result, "report": fi.report(designs5), "imports": sorted(designs5[0].imports)}
+# Two posts whose tops are level: a pick of one top, told by the outline the file keeps for it after each step; an extrude
+# that starts at a face; a revolve about the axis of a round face; a triangle closed only where its lines cross
+def ring_of(face, shell, corners):
+    """Records of a flat face and its outline, as cadmpeg has them."""
+    n = len(corners)
+    return {"faces": [{"id": face, "shell": shell, "loops": {"kind": "unspecified", "loops": [f"{face}l"]}}],
+            "loops": [{"id": f"{face}l", "face": face, "boundary": {"kind": "ring", "coedges": [f"{face}c{i}" for i in range(n)]}}],
+            "coedges": [{"id": f"{face}c{i}", "edge": f"{face}e{i}"} for i in range(n)],
+            "edges": [{"id": f"{face}e{i}", "ends": {"start": f"{face}v{i}", "end": f"{face}v{(i + 1) % n}"}} for i in range(n)],
+            "vertices": [{"id": f"{face}v{i}", "point": f"{face}p{i}"} for i in range(n)],
+            "points": [{"id": f"{face}p{i}", "position": at(*c)} for i, c in enumerate(corners)]}
+pick = lambda face_id, o, n: {**face(o, n), "target": {"kind": "native", "value": {}}, "resolved": [{"kind": "face", "value": face_id}]}
+start_at = lambda f, *p: (f["definition"]["operation"]["value"].update(origin={"kind": "faces", "value": {"faces": named(*p)}}), f)[1]
+f6 = [feature("S1", "sketch", {}), extrude("Base", area("s1", *sides("a")), at_origin, amount("n5"), new),
+      feature("S2", "sketch", {}), extrude("Posts", named(*(area("s2", *sides(k))["picks"]["value"][0] for k in "bc")), at_origin, amount("n10"), {"kind": "apply", "op": {"kind": "join"}, "targets": {"kind": "all"}}),
+      extrude("Taller", named(pick("top", at(0, 0, 10), at(0, 0, 1))), at_origin, amount("n5"), {"kind": "apply", "op": {"kind": "join"}, "targets": {"kind": "all"}}),
+      feature("S3", "sketch", {}), start_at(extrude("Cap", area("s3", "k3"), at_origin, amount("n2"), {"kind": "apply", "op": {"kind": "join"}, "targets": {"kind": "all"}}), pick("high", at(0, 0, 15), at(0, 0, 1))),
+      feature("S4", "sketch", {}), feature("Collar", "revolve", {"profile": area("s4", *sides("d")), "axis": {"inputs": [{"reference": {"kind": "picks", "value": named({"target": {"kind": "native", "value": {}},
+          "witness": {"surface": {"kind": "cylinder", "origin": at(10, 10, 0), "axis": at(0, 0, 1), "radius": 2}}})}}]}, "span": {"kind": "between", "start": at_origin, "end": amount("a360")}, "output": {"body": {"kind": "solid"}, "boolean": new}}),
+      feature("S5", "sketch", {}), extrude("Wedge", named({"target": {"kind": "native", "value": {"within": {"kind": "sketch", "value": "s5"}}}}), at_origin, amount("n5"), new)]
+outline = ring_of("top", "sh", [(25, 5, 10), (35, 5, 10), (35, 15, 10), (25, 15, 10)])
+blocky = {"bodies": [{"id": b, "kind": "solid", "name": n, "visible": True} for b, n in (("post", "Posts"), ("collar", "Collar"), ("wedge", "Wedge"))], "regions": [{"id": "rg", "body": "post"}], "shells": [{"id": "sh", "region": "rg"}]}
+past = history(f6, {"Base": ["post"], "Collar": ["collar"], "Wedge": ["wedge"]}, {})
+for e_ in past:  # the top is there after Posts, and gone after Taller
+    if e_["of"]["value"]["value"]["value"] == "Posts":
+        e_["content"]["delta"]["records"] |= outline
+doc6 = {**doc, "geometry": blocky, "design": {"parameters": [count("n5", 5), count("n10", 10), count("n2", 2), deg("a360", 360)],
+    "sketches": [{"id": s, "owner": s.upper(), "plane": {"resolved": {"s4": XZ, "s2": XY}.get(s, XY)}} for s in ("s1", "s2", "s3", "s4", "s5")],
+    "sketch_entities": quad("s1", "a", 0, 0, 40, 20) + quad("s2", "b", 5, 5, 10, 10) + quad("s2", "c", 25, 5, 10, 10) + [of("k3", "s3", "circle", {"center": uv(30, 10), "radius": 2})] + quad("s4", "d", 12, 30, 3, 3)
+        + [of("t1", "s5", "line", {"start": uv(60, 0), "end": uv(75, 0)}), of("t2", "s5", "line", {"start": uv(60, 0), "end": uv(60, 10)}), of("t3", "s5", "line", {"start": uv(60, 10), "end": uv(70, 0)})],
+    "sketch_constraints": [], "features": f6, "evaluations": past, "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f6]}}]}}
+posts = Box(40, 20, 5, align=corner) + Pos(5, 5, 0) * Box(10, 10, 10, align=corner) + Pos(25, 5, 0) * Box(10, 10, 15, align=corner) + Pos(30, 10, 15) * Cylinder(2, 2, align=low)
+from build123d import Polygon, extrude as push
+wedge = push(Polygon((60, 0), (70, 0), (60, 10), align=None), 5)
+collar = Pos(10, 0, 30) * (Cylinder(5, 3, align=low) - Cylinder(2, 3, align=low))  # the sketch is in y = 0, so its axis is moved there
+collar = turn(Plane.XZ * Pos(13.5, 31.5) * Rectangle(3, 3), Axis((10, 10, 0), (0, 0, 1)), 360)
+export_step(Compound(children=[posts.solid(), collar.solid(), wedge.solid()]), path)
+files6, designs6 = fi.convert(kernel, doc6, open(path, "rb").read(), "Posts")
+level = {"src": files6["posts"], "steps": designs6[0].steps, "result": designs6[0].result, "report": fi.report(designs6)}
+from tryout import Tryout
+guard = Tryout()
+plate = "from build123d import *\nwith BuildPart() as p:\n    Box(1, 1, 1)\n"
+tried = [guard.ask(src, "designs/p.py", {}, limit) for src, limit in ((plate, 60), (plate + "import os\nos.abort()\n", 60), (plate + "while True: pass\n", 1), (plate, 60))]
+guard.close()
 # What is worked out once for a shape isn't taken over by a moved copy of it
 one = Solid.make_box(1, 1, 1)
 fi.box(one), fi.measures(one)
 apart = [fi.overlap(one, one.moved(Location((5, 0, 0)))), fi.box(one.moved(Location((5, 0, 0))))[0][0]]
-print(json.dumps({"away": away, "apart": apart, "hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
+print(json.dumps({"away": away, "level": level, "tried": tried, "apart": apart, "hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
