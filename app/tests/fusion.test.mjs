@@ -67,6 +67,18 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.deepEqual(away.result.map((r) => r[3]), [true, true, true], away.report);
   assert.deepEqual(out.apart, [0, 5], "a moved copy of a shape has its own box");
   assert.deepEqual(out.tried, ["ok", "crash", "slow", "ok"], "a step that crashes OpenCascade doesn't take the import along");
+  const horn = out.horn;
+  assert.match(horn.src, /loft\(\[regions\(sk1, .*\), sk2\.sketch\]\)/);
+  assert.match(horn.src, /add\(Location\(\(0, 0, 30\)\) \* Sphere\(4, mode=Mode\.PRIVATE\)\)/);
+  assert.match(horn.src, /add\(Location\(\(40, 0, 0\)\) \* Box\(20, 12, 10, align=Align\.MIN, mode=Mode\.PRIVATE\)\)/, "a height given downwards");
+  assert.match(horn.src, /chamfer\(.*, length=2, length2=4, reference=/);
+  assert.match(horn.src, /chamfer\(.*, length=3, angle=30, reference=/);
+  assert.match(horn.src, /chamfer\(.*, length=1\)/, "45°: the same on both sides");
+  assert.match(horn.report, /Name: it is the text 'Two lines' in the font Some Hand/);
+  assert.match(horn.src, /loft\(\[horn\.faces\(\).*, sk3\.sketch\]\)/, "a loft from a face");
+  assert.deepEqual(horn.steps.filter((s) => s[1] === "missing").map((s) => s[0]), ["Guided", "Name"], horn.report);
+  assert.deepEqual(horn.result.map((r) => r[3]), [true, true], horn.report);
+  assert.ok(Math.abs(out.meshed[0] - 1) < 1e-3 && Math.abs(out.meshed[1] - 1) < 1e-3 && out.meshed[2] < 0.01, JSON.stringify(out.meshed));
   const level = out.level;
   assert.deepEqual(level.steps.filter((s) => s[1] === "missing"), [], level.report);
   assert.match(level.report, /Cap: it starts at a face in Fusion; here 15 mm from its sketch/);

@@ -107,7 +107,7 @@ def py_name(text, taken, fallback="part"):
 
 
 RESERVED = {"c", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
-            "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "split",
+            "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "loft", "split", "Sphere", "Cylinder", "Box", "Torus",
             "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "fastened", "slider", "wall", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole", "facing"}
 
 
@@ -410,6 +410,7 @@ class Design:
             made = next((p for p in doc["model"]["product_definitions"] if occ and p["id"] == occ["prototype"]), {})
             f.setdefault("name", " ".join(["Component", made.get("source_name") or made.get("part_number") or ""]).strip() if occ else f["definition"]["operation"]["kind"])
         self.entities = {e["id"]: e for e in d["sketch_entities"]}
+        self.texts = {t.get("id"): t for t in ((doc.get("native") or {}).get("f3d") or {}).get("sketch_texts") or []}
         self.sketches = {s["id"]: s for s in d["sketches"]}
         self.sketch_of = {s["owner"]: s for s in d["sketches"]}
         self.constraints = d["sketch_constraints"]
@@ -1281,6 +1282,9 @@ class Design:
             if len(within) == 1 and next(iter(within)) in self.sk:
                 raise Unclear(self.sk[within.pop()])
         if any(p["target"]["kind"] != "sketch_region" for p in got):
+            for p in got:
+                if words := self.words(p["target"].get("value")):
+                    raise Unsupported(words)
             raise Unsupported("its profile isn't a sketch region")
         ids = {p["target"]["value"]["sketch"] for p in got}
         if len(ids) != 1 or next(iter(ids)) not in self.sk:
@@ -1670,6 +1674,36 @@ class Design:
         tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
         self.boolean(v["output"], f"revolve({profile}, axis={about}{f', revolution_arc={arc}' if arc else ''}", tool, name)
 
+    def words(self, entity):
+        """Why the text a profile is made of isn't written, or None when it isn't text."""
+        e = self.entities.get(entity) if isinstance(entity, str) else None
+        t = self.texts.get(e.get("native_ref")) if e else None
+        return t and f"it is the text {' '.join(t['text'].split())!r} in the font {t['font_family']}, and text isn't imported yet"
+
+    def loft(self, v, name):
+        import caad
+        from build123d import loft
+        if (v["output"].get("body") or {}).get("kind", "solid") != "solid":
+            raise Unsupported("it makes a surface")
+        if v.get("guides") or v.get("cross"):
+            raise Unsupported("it follows rails or a centre line")
+        if ((v.get("shape") or {}).get("closed") or {}).get("value"):
+            raise Unsupported("it closes on itself")
+        codes, shapes = [], []
+        for q in v["sections"]:
+            if q["form"]["kind"] != "profile":
+                raise Unsupported(f"one of its sections is a {q['form']['kind']}")
+            if (q.get("condition") or {}).get("kind", "free") != "free":
+                raise Unsupported(f"it leaves a section by a rule ({q['condition']['kind']})")
+            form = copy.deepcopy(q["form"])
+            for p in picks(form):  # Fusion goes from outline to outline: a hole in a section isn't in the result
+                if p["target"]["kind"] == "sketch_region":
+                    p["target"]["value"]["region"]["holes"] = []
+            sk, code = self.profile(form)
+            codes.append(code)
+            shapes.append(eval(code, {**self.kernel._env(), "wall": caad.wall, "regions": caad.regions}))
+        self.boolean(v["output"], f"loft([{', '.join(codes)}]", loft(shapes), name)
+
     def combine(self, v, name):
         op = v["op"]["kind"]
         if op not in OPS:
@@ -1894,11 +1928,95 @@ class Design:
             size = s.get("size") or section.get("size") or {"kind": "variable"}
             if (section.get("profile") or {}).get("kind", "circular") != "circular":
                 raise Unsupported(f"its rounding is {section['profile']['kind']}, not circular")
+            if kind == "chamfer" and size["kind"] in ("distances", "distance_angle"):
+                written.append((part, self.uneven(part, ix, size, name)))
+                continue
             if size["kind"] not in ("distance", "radius", "constant", "equal_distance"):
                 raise Unsupported(f"its size is {size['kind']}")
             written.append((part, f"# Fusion: {name}\n{kind}({self.edges_code(part, ix)}, {key}={self.amount(size['value'])[0]})"))
         for part, code in written:
             self.put(part, code)
+
+    def uneven(self, part, ix, size, name):
+        """A chamfer with two sizes, or a size and an angle. The file doesn't say which side the first is measured on: the
+        one that leaves the corners the finished body has."""
+        from build123d import chamfer
+        v = size["value"]
+        keys = ("first", "second") if size["kind"] == "distances" else ("distance", "angle")
+        (a, a_), (b, b_) = (self.amount(v[k]) for k in keys)
+        word = "length2" if keys[1] == "second" else "angle"
+        head = f"# Fusion: {name}\nchamfer({self.edges_code(part, ix)}, length={a}"
+        shape = self.shapes()[part]
+        if word == "length2" and abs(a_ - b_) < 1e-9:
+            return f"{head})"
+        every = self.kernel._objs("edge")
+        edges = [every[i][0] for i in ix]
+        before = [tuple(p) for p in shape.vertices()]
+        ends = [tuple(p) for k in self.parts[part] if k in self.finals for p in self.finals[k].vertices()]
+        near = lambda p, there: any(math.dist(p, q) < 1e-3 for q in there)  # noqa: E731
+        fits = []
+        for i, (f, *_) in enumerate(self.kernel._objs("face")):  # numbered over all parts
+            if all(any(e.is_same(g) for g in f.edges()) for e in edges):
+                other = b_
+                if word == "angle":  # CAAD's angle is for faces square to each other: work out the size on the other one
+                    g = next((g for g in shape.faces() if not g.is_same(f) and any(edges[0].is_same(e) for e in g.edges())), None)
+                    if g is None:
+                        continue
+                    here = edges[0].position_at(0.5)
+                    between = 180 - f.normal_at(here).get_angle(g.normal_at(here))
+                    if abs(between - 90) > 1e-6:
+                        if between + b_ > 179:
+                            continue
+                        other = a_ * math.sin(math.radians(b_)) / math.sin(math.radians(180 - b_ - between))
+                if word == "angle" and other == b_ and abs(b_ - 45) < 1e-9 or other != b_ and abs(other - a_) < 1e-9:
+                    return f"{head})"  # the same on both sides
+                try:
+                    got = chamfer(edges, a_, reference=f, **{word if other == b_ else "length2": other})
+                except Exception:
+                    continue
+                made = [p for p in map(tuple, got.vertices()) if not near(p, before)]
+                fits.append((sum(near(p, ends) for p in made) / max(1, len(made)), i, None if other == b_ else other))
+        fits.sort(reverse=True, key=lambda q: q[0])
+        if not fits or fits[0][0] == 0 or len(fits) > 1 and fits[0][0] - fits[1][0] < 1e-9:
+            raise Unsupported("the side its first size is on couldn't be told")
+        side = self.kernel.select("face", [fits[0][1]])["selectors"][0]["expr"]
+        if fits[0][2] is not None:
+            self.notes.append(f"its angle of {b}° is written as a second size, for the angle its faces are at now")
+            word, b = "length2", num(fits[0][2])
+        return f"{head}, {word}={b}, reference={side})"
+
+    def primitive(self, v, name):
+        """A ball, box, cylinder or ring made without a sketch."""
+        import build123d as b3
+        kind, s = v["shape"]["kind"], v["shape"]["value"]
+
+        def radius(q):
+            if q["kind"] != "diameter":
+                return self.amount(q["value"] if q["kind"] == "radius" else q)
+            code, d = self.amount(q["value"])
+            return num(d / 2) if re.fullmatch(r"-?[\d.]+", code) else f"{code} / 2" if re.fullmatch(r"\w+", code) else f"({code}) / 2", d / 2
+        r = (v.get("placement") or {}).get("resolved")
+        if not r:
+            raise Unsupported("its place couldn't be read")
+        at = b3.Plane(xyz(r["origin"]), xyz(r["x_axis"]), xyz(r["z_axis"])).location
+        if kind == "sphere":
+            sizes, call, at = [radius(s["radius"])], "Sphere({}", b3.Location(at.position)
+        elif kind == "cylinder":
+            sizes, call = [radius(s["radius"]), self.amount(s["height"])], "Cylinder({}, {}, align=(Align.CENTER, Align.CENTER, Align.MIN)"
+        elif kind == "box":  # from a corner
+            sizes, call = [self.amount(q) for q in s["size"]], "Box({}, {}, {}, align=Align.MIN"
+        elif kind == "torus" and len(s["radii"]) == 2:
+            sizes, call = [radius(q) for q in s["radii"]], "Torus({}, {}"
+        else:
+            raise Unsupported(f"this kind of primitive ({kind})")
+        # A negative height went the other way when it was made: its place is given for that
+        sizes = [(c if d >= 0 else c[1:] if re.fullmatch(r"-[\w.]+", c) else f"-({c})", abs(d)) for c, d in sizes]
+        call += ", mode=Mode.PRIVATE)"  # else the part gets it at the origin too
+        code = call.format(*(c for c, _ in sizes))
+        if any(abs(q) > 1e-9 for q in (*at.position, *at.orientation)):
+            code = f"{at_code(at)} * {code}"
+        tool = eval(call.format(*(repr(d) for _, d in sizes)), vars(b3)).moved(at)
+        self.boolean(v["output"], f"add({code}", tool, name)
 
     def seeds(self, v):
         """[(part, the name or names its result has, how it was combined)] of the steps a pattern repeats. A step gets a
@@ -2433,6 +2551,10 @@ class Design:
             self.revolve(v, f["name"])
         elif kind == "combine":
             self.combine(v, f["name"])
+        elif kind == "loft":
+            self.loft(v, f["name"])
+        elif kind == "primitive":
+            self.primitive(v, f["name"])
         elif kind == "split":
             self.split(v, f["name"])
         elif kind == "place":
@@ -2586,8 +2708,15 @@ class Design:
             for k in mine[:1]:
                 f = self.finals[k]
                 a, b = shape.bounding_box(), f.bounding_box()
-                same = abs(shape.volume - f.volume) < MATCH * f.volume and abs(shape.area - f.area) < 2 * MATCH * f.area and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
-                out.append((part, shape.volume, f.volume, same and (alike(shape, f) or overlap(shape, f) > (1 - MATCH) * f.volume)))
+                there = all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
+                same = there and abs(shape.volume - f.volume) < MATCH * f.volume and abs(shape.area - f.area) < 2 * MATCH * f.area
+                same = same and (alike(shape, f) or overlap(shape, f) > (1 - MATCH) * f.volume)
+                if there and not same and abs(shape.volume - f.volume) < 0.01 * f.volume:
+                    (v, area, c), (w, area_, c_) = meshed(shape), meshed(f)
+                    if abs(v - w) < MATCH * w and abs(area - area_) < MATCH * area_ and (c - c_).length < 0.01:
+                        out.append((part, v, w, True))
+                        continue
+                out.append((part, shape.volume, f.volume, same))
             if shape is None:
                 out += [(part, 0.0, self.finals[k].volume, False) for k in held if k in self.finals and k not in self.gone]
         out += [(self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False) for k in self.left_over() if k not in self.hidden]
@@ -2620,6 +2749,27 @@ def box(s):
 
 def measures(s):
     return once(s, "_caad_measures", lambda: (s.volume, s.area, s.center()))
+
+
+def meshed(s):
+    """(volume, area, centre) from a fine mesh. OpenCascade's own figures can be out by a part in a hundred for a body whose
+    lofted faces came through STEP: it measures those by their edges as drawn on the surface, a mesh by the edges in space."""
+    from copy import deepcopy
+    import numpy as np
+    from build123d import Vector
+    points, triangles = deepcopy(s).tessellate(box_diagonal(s) * 1e-5, 0.05)
+    p = np.array([tuple(q) for q in points])
+    mid = p.mean(axis=0)
+    t = p[np.array(triangles)] - mid
+    v = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6
+    area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1).sum() / 2
+    centre = mid + (t.sum(axis=1) * v[:, None]).sum(axis=0) / 4 / v.sum()
+    return float(v.sum()), float(area), Vector(*map(float, centre))
+
+
+def box_diagonal(s):
+    lo, hi = box(s)
+    return sum((q - p) ** 2 for p, q in zip(lo, hi)) ** 0.5
 
 
 def overlap(a, b):

@@ -190,7 +190,7 @@ f5 = [feature("S1", "sketch", {}), extrude("Block", area("s1", *sides("a")), at_
       feature("Shift", "transform_bodies", {"bodies": bodies("twin"), "transformation": {"resolved": moved(60, 0, 5, math.radians(90))}, "mode": {"kind": "move"}}),
       feature("S2", "sketch", {}), extrude("Spare", area("s2", *sides("b")), at_origin, amount("n5"), new),
       feature("Drop", "delete_bodies", {"bodies": bodies("spare"), "retain": "delete_selected"}),
-      feature("Blend", "loft", {}), feature("S4", "sketch", {}), extrude("Tool", area("s4", *sides("d")), at_origin, amount("n5"), new),
+      feature("Blend", "sweep", {}), feature("S4", "sketch", {}), extrude("Tool", area("s4", *sides("d")), at_origin, amount("n5"), new),
       feature("Weld", "combine", {"target": bodies("lump"), "tools": bodies("tool"), "op": {"kind": "join"}, "tools_after": "consumed"}),
       feature("S3", "sketch", {}), extrude("Notch", area("s3", *sides("c")), at_origin, amount("n5"), cut("twin")), extrude("Late", area("s2", *sides("b")), at_origin, amount("n5"), new)]
 doc5 = {**doc, "geometry": {"bodies": [{"id": b, "kind": "solid", "name": n, "visible": b != "old"} for b, n in (("block", "Block"), ("twin", "Twin"), ("lump", "Lump"), ("old", "Old"))]}, "design": {
@@ -241,6 +241,41 @@ collar = turn(Plane.XZ * Pos(13.5, 31.5) * Rectangle(3, 3), Axis((10, 10, 0), (0
 export_step(Compound(children=[posts.solid(), collar.solid(), wedge.solid()]), path)
 files6, designs6 = fi.convert(kernel, doc6, open(path, "rb").read(), "Posts")
 level = {"src": files6["posts"], "steps": designs6[0].steps, "result": designs6[0].result, "report": fi.report(designs6)}
+# A loft from a circle to a rectangle, one that starts at a face, and one along a guide, which isn't written
+free = lambda form: {"form": {"kind": "profile", **form}, "condition": {"kind": "free"}}
+lofted = lambda i, *forms, **more: feature(i, "loft", {"sections": [free(f) for f in forms], "cross": [], "guides": [], "shape": {"closed": False}, **more})
+joined = {"kind": "apply", "op": {"kind": "join"}, "targets": {"kind": "all"}}
+ring = area("s1", "k1")
+ring["picks"]["value"][0]["target"]["value"]["region"]["holes"] = [[{"entity": "k2"}]]  # not in the result: a loft goes from outline to outline
+primitive = lambda i, shape, size, o, op: feature(i, "primitive", {"shape": {"kind": shape, "value": size}, "placement": {"resolved": {**XY, "origin": o}}, "output": {"body": {"kind": "solid"}, "boolean": op}})
+bevel = lambda i, x, y, size: feature(i, "chamfer", {"sets": [{"edges": {"picks": {"kind": "named", "value": [{"witness": {"point": at(x, y, 5), "endpoints": [at(x, y, 0), at(x, y, 10)]}}]}}, "size": size}]})
+literal = lambda v: {"kind": "literal", "value": v}
+f7 = [feature("S1", "sketch", {}), feature("S2", "sketch", {}), feature("S3", "sketch", {}),
+      lofted("Neck", ring, area("s2", *sides("a")), output={"body": {"kind": "solid"}, "boolean": new}),
+      lofted("Tip", named({**face(at(0, 0, 20), at(0, 0, 1)), "target": {"kind": "native", "value": {}}}), area("s3", "k3"), output={"body": {"kind": "solid"}, "boolean": joined}),
+      lofted("Guided", area("s1", "k1"), area("s2", *sides("a")), output={"body": {"kind": "solid"}, "boolean": joined}, guides=[{}]),
+      primitive("Ball", "sphere", {"radius": {"kind": "diameter", "value": literal(8)}}, at(0, 0, 30), joined),
+      primitive("Brick", "box", {"size": [literal(20), literal(12), literal(-10)]}, at(40, 0, 0), new),
+      bevel("Uneven", 40, 0, {"kind": "distances", "value": {"first": literal(2), "second": literal(4)}}),
+      bevel("Steep", 60, 12, {"kind": "distance_angle", "value": {"distance": literal(3), "angle": literal(30)}}),
+      bevel("Even", 60, 0, {"kind": "distance_angle", "value": {"distance": literal(1), "angle": literal(45)}}),
+      extrude("Name", named({"target": {"kind": "sketch_entity", "value": "tx"}}), at_origin, literal(1), joined)]
+doc7 = {**doc, "geometry": {"bodies": [{"id": "horn", "kind": "solid", "name": "Horn"}, {"id": "brick", "kind": "solid", "name": "Brick"}]}, "native": {"f3d": {"sketch_texts": [{"id": "nt", "text": "Two\nlines", "font_family": "Some Hand"}]}}, "design": {"parameters": [],
+    "sketches": [{"id": f"s{i}", "owner": f"S{i}", "plane": {"resolved": {**XY, "origin": at(0, 0, z)}}} for i, z in ((1, 0), (2, 20), (3, 30))],
+    "sketch_entities": [of("k1", "s1", "circle", {"center": uv(0, 0), "radius": 10}), of("k2", "s1", "circle", {"center": uv(0, 0), "radius": 3}),
+        {"id": "tx", "sketch": "s1", "native_ref": "nt", "definition": {"kind": "defined", "value": {"form": {"kind": "native", "value": "f3d:text"}}}}] + quad("s2", "a", -5, -4, 10, 8) + [of("k3", "s3", "circle", {"center": uv(1, 0), "radius": 2})],
+    "sketch_constraints": [], "features": f7, "evaluations": history(f7, {"Neck": ["horn"], "Brick": ["brick"]}, {}), "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f7]}}]}}
+from build123d import Circle, Sphere, loft
+neck = loft([Circle(10), Pos(0, 0, 20) * Rectangle(10, 8)])
+neck = neck + loft([neck.faces().sort_by(Axis.Z)[-1], Pos(1, 0, 30) * Circle(2)]) + Pos(0, 0, 30) * Sphere(4)
+rise = 3 * math.tan(math.radians(30))
+brick = push(Polygon((44, 0), (59, 0), (60, 1), (60, 12 - rise), (57, 12), (40, 12), (40, 2), align=None), 10)
+export_step(Compound(children=[neck.solid(), brick.solid()]), path)
+files7, designs7 = fi.convert(kernel, doc7, open(path, "rb").read(), "Horn")
+horn = {"src": files7["horn"], "steps": designs7[0].steps, "result": designs7[0].result, "report": fi.report(designs7)}
+# A tilted cone measured from its mesh
+cone = loft([Circle(10), Pos(20, 0, 30) * Circle(4)])
+meshed = [fi.meshed(cone)[0] / (math.pi * 10 * (100 + 40 + 16)), fi.meshed(cone)[1] / cone.area, (fi.meshed(cone)[2] - cone.center()).length]
 from tryout import Tryout
 guard = Tryout()
 plate = "from build123d import *\nwith BuildPart() as p:\n    Box(1, 1, 1)\n"
@@ -250,4 +285,4 @@ guard.close()
 one = Solid.make_box(1, 1, 1)
 fi.box(one), fi.measures(one)
 apart = [fi.overlap(one, one.moved(Location((5, 0, 0)))), fi.box(one.moved(Location((5, 0, 0))))[0][0]]
-print(json.dumps({"away": away, "level": level, "tried": tried, "apart": apart, "hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
+print(json.dumps({"away": away, "level": level, "horn": horn, "meshed": meshed, "tried": tried, "apart": apart, "hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))

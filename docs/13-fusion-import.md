@@ -12,7 +12,7 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 
 1. **[cadmpeg](https://github.com/cadmpeg/cadmpeg)** (a separate program, Apache-2.0) decodes the file to JSON: timeline, sketches with constraints, parameters with formulas, chosen regions, edges and bodies, and the finished bodies as STEP. It is pinned by version and checksum (`service/cadmpeg.sh`) and runs without network, seeing only the file.
 2. **`service/fusion_import.py`** writes the timeline step by step and builds after each one, because selectors, projected edges and target bodies only make sense on the model as it is at that step.
-3. **The finished parts are compared with Fusion's bodies**: volume, bounding box and overlap. The report names every step that didn't come across. Nothing is guessed silently.
+3. **The finished parts are compared with Fusion's bodies**: volume, area, bounding box and overlap. OpenCascade can measure a lofted face that came through STEP wrongly (by 1%), so bodies that nearly agree are measured again from a fine mesh. The report names every step that didn't come across. Nothing is guessed silently.
 
 ## How Fusion maps to CAAD
 
@@ -37,9 +37,11 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Move a body | `add(<part>.part.moved(Location(...)), mode=Mode.REPLACE)` |
 | Remove a body | The part becomes `Mode.PRIVATE`: there for its steps, not in the result |
 | Cut drawn in one component, through a body of another | The cut, moved to where that body was at the time |
-| Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
+| Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position. Two sizes, or a size and an angle: the file doesn't say which side the first is on, so the side that gives the finished corners is taken |
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
 | Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
+| Loft between sketch areas and faces | `loft([<regions>, …])`, from outline to outline: Fusion ignores holes in a section |
+| Sphere, box, cylinder, torus | `add(<where> * Sphere(r, mode=Mode.PRIVATE))`: placed by number |
 | Thin extrude | `extrude(wall(<regions>, thickness), …)` |
 | Extrude of a face, tapered, symmetric, or from or to a parallel face or plane | `extrude(<face>, …)`, `taper=`, `both=True`, and fixed lengths (reported) |
 | Base feature: bodies without a timeline (a bought part) | A STEP file in `imports/` and one part that inserts it, up to 45 MB |
@@ -83,7 +85,7 @@ A mate in CAAD is between geometry of two parts; a Fusion joint is between two f
 
 ## Not yet
 
-- Steps: offset faces; cut and paste; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, loft, thread; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
+- Steps: offset faces; cut and paste; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, thread; lofts with guides, or that keep a direction at an end, start at a point or an edge, or close on themselves; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
 - Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Holes: threads, slots, "to" a face, and the pointed bottom of a blind counterbore or countersink. Shells: walls both ways or of several thicknesses, open faces that aren't flat.
 - A line that joins two holes of an area leaves a slit of no width; the report calls such a part different.
