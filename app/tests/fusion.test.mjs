@@ -77,7 +77,8 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.match(horn.report, /Name: it is the text 'Two lines' in the font Some Hand/);
   assert.match(horn.src, /loft\(\[horn\.faces\(\).*, sk3\.sketch\]\)/, "a loft from a face");
   assert.deepEqual(horn.steps.filter((s) => s[1] === "missing").map((s) => s[0]), ["Guided", "Name"], horn.report);
-  assert.deepEqual(horn.result.map((r) => r[3]), [true, true], horn.report);
+  assert.match(horn.src, /split\(bisect_by=Plane\.YZ, keep=Keep\.BOTTOM\)/, "split by a main plane");
+  assert.deepEqual(horn.result.map((r) => r[3]), [true, true, true, true, true], horn.report);
   assert.ok(Math.abs(out.meshed[0] - 1) < 1e-3 && Math.abs(out.meshed[1] - 1) < 1e-3 && out.meshed[2] < 0.01, JSON.stringify(out.meshed));
   const level = out.level;
   assert.deepEqual(level.steps.filter((s) => s[1] === "missing"), [], level.report);

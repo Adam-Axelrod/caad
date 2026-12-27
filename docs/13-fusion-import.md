@@ -27,7 +27,7 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Two-sided extrude | The sketch moved to where it starts. The second side is measured the other way, so −5 starts 5 mm along |
 | Body | A part of its own, under Fusion's name |
 | Construction plane at an offset | The sketches on it are on `<what it is offset from>.offset(<its formula>)`; other construction planes, axes and points only give positions |
-| Split body | The new body starts as a copy; each copy is cut (`plane_through` a sketch line) |
+| Split body | The new body starts as a copy; each copy is cut: `plane_through` a sketch line, a main plane, or the plane of a flat face |
 | Revolve | `revolve(<regions>, axis=…)`: about Z, X, Y, a line of a sketch (`axis(sk, line)`), else a fixed axis. Symmetric or two-sided: the sketch turned to where it starts (`.rotate(axis, -60)`) |
 | Pattern of steps | The step gets a name, `cut1 = extrude(…)`, and is repeated: `linear_pattern(cut1, …)`, `circular_pattern(cut1, …)`. A total distance becomes a spacing |
 | Pattern of bodies | A part for each copy; its place keeps the formula, the number of parts doesn't |

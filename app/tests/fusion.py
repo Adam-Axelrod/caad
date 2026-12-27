@@ -253,6 +253,7 @@ ring["picks"]["value"][0]["target"]["value"]["region"]["holes"] = [[{"entity": "
 primitive = lambda i, shape, size, o, op: feature(i, "primitive", {"shape": {"kind": shape, "value": size}, "placement": {"resolved": {**XY, "origin": o}}, "output": {"body": {"kind": "solid"}, "boolean": op}})
 bevel = lambda i, x, y, size: feature(i, "chamfer", {"sets": [{"edges": {"picks": {"kind": "named", "value": [{"witness": {"point": at(x, y, 5), "endpoints": [at(x, y, 0), at(x, y, 10)]}}]}}, "size": size}]})
 literal = lambda v: {"kind": "literal", "value": v}
+halve = lambda i, body, tools: feature(i, "split", {"mode": {"kind": "by_tools", "targets": bodies(body), "tools": tools, "kept": {"kind": "all"}}})
 f7 = [feature("S1", "sketch", {}), feature("S2", "sketch", {}), feature("S3", "sketch", {}),
       lofted("Neck", ring, area("s2", *sides("a")), output={"body": {"kind": "solid"}, "boolean": new}),
       lofted("Tip", named({**face(at(0, 0, 20), at(0, 0, 1)), "target": {"kind": "native", "value": {}}}), area("s3", "k3"), output={"body": {"kind": "solid"}, "boolean": joined}),
@@ -262,18 +263,21 @@ f7 = [feature("S1", "sketch", {}), feature("S2", "sketch", {}), feature("S3", "s
       bevel("Uneven", 40, 0, {"kind": "distances", "value": {"first": literal(2), "second": literal(4)}}),
       bevel("Steep", 60, 12, {"kind": "distance_angle", "value": {"distance": literal(3), "angle": literal(30)}}),
       bevel("Even", 60, 0, {"kind": "distance_angle", "value": {"distance": literal(1), "angle": literal(45)}}),
+      primitive("Bar", "box", {"size": [literal(20), literal(5), literal(5)]}, at(-8, 50, 0), new),
+      halve("Middle", "bar", {"kind": "plane", "inputs": [{"reference": {"kind": "picks", "value": named({"target": {"kind": "principal", "value": {"entity": "yz_plane"}}})}}]}),
+      halve("Along", "bar2", {"kind": "geometry", "tools": named({"target": {"kind": "native", "value": {}}, "witness": {"surface": {"kind": "plane", "origin": at(4, 0, 0), "normal": at(1, 0, 0), "u_axis": at(0, 1, 0)}}})}),
       extrude("Name", named({"target": {"kind": "sketch_entity", "value": "tx"}}), at_origin, literal(1), joined)]
-doc7 = {**doc, "geometry": {"bodies": [{"id": "horn", "kind": "solid", "name": "Horn"}, {"id": "brick", "kind": "solid", "name": "Brick"}]}, "native": {"f3d": {"sketch_texts": [{"id": "nt", "text": "Two\nlines", "font_family": "Some Hand"}]}}, "design": {"parameters": [],
+doc7 = {**doc, "geometry": {"bodies": [{"id": "horn", "kind": "solid", "name": "Horn"}, {"id": "brick", "kind": "solid", "name": "Brick"}, *({"id": b, "kind": "solid", "name": b.title()} for b in ("bar", "bar2", "bar3"))]}, "native": {"f3d": {"sketch_texts": [{"id": "nt", "text": "Two\nlines", "font_family": "Some Hand"}]}}, "design": {"parameters": [],
     "sketches": [{"id": f"s{i}", "owner": f"S{i}", "plane": {"resolved": {**XY, "origin": at(0, 0, z)}}} for i, z in ((1, 0), (2, 20), (3, 30))],
     "sketch_entities": [of("k1", "s1", "circle", {"center": uv(0, 0), "radius": 10}), of("k2", "s1", "circle", {"center": uv(0, 0), "radius": 3}),
         {"id": "tx", "sketch": "s1", "native_ref": "nt", "definition": {"kind": "defined", "value": {"form": {"kind": "native", "value": "f3d:text"}}}}] + quad("s2", "a", -5, -4, 10, 8) + [of("k3", "s3", "circle", {"center": uv(1, 0), "radius": 2})],
-    "sketch_constraints": [], "features": f7, "evaluations": history(f7, {"Neck": ["horn"], "Brick": ["brick"]}, {}), "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f7]}}]}}
+    "sketch_constraints": [], "features": f7, "evaluations": history(f7, {"Neck": ["horn"], "Brick": ["brick"], "Bar": ["bar"], "Middle": ["bar2"], "Along": ["bar3"]}, {}), "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f7]}}]}}
 from build123d import Circle, Sphere, loft
 neck = loft([Circle(10), Pos(0, 0, 20) * Rectangle(10, 8)])
 neck = neck + loft([neck.faces().sort_by(Axis.Z)[-1], Pos(1, 0, 30) * Circle(2)]) + Pos(0, 0, 30) * Sphere(4)
 rise = 3 * math.tan(math.radians(30))
 brick = push(Polygon((44, 0), (59, 0), (60, 1), (60, 12 - rise), (57, 12), (40, 12), (40, 2), align=None), 10)
-export_step(Compound(children=[neck.solid(), brick.solid()]), path)
+export_step(Compound(children=[neck.solid(), brick.solid(), *(Solid.make_box(d, 5, 5, Plane((x, 50, 0))) for x, d in ((-8, 8), (0, 4), (4, 8)))]), path)
 files7, designs7 = fi.convert(kernel, doc7, open(path, "rb").read(), "Horn")
 horn = {"src": files7["horn"], "steps": designs7[0].steps, "result": designs7[0].result, "report": fi.report(designs7)}
 # A tilted cone measured from its mesh

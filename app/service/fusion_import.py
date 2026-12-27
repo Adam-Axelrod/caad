@@ -2189,17 +2189,33 @@ class Design:
 
     def split(self, v, name):
         from build123d import Keep, Plane
-        if v["mode"]["kind"] != "by_tools" or v["mode"]["tools"]["kind"] != "geometry" or (v["mode"].get("kept") or {}).get("kind") != "all":
+        if v["mode"]["kind"] != "by_tools" or v["mode"]["tools"]["kind"] not in ("geometry", "plane") or (v["mode"].get("kept") or {}).get("kind") != "all":
             raise Unsupported("this kind of split")
         hit = self.targets(self.resolved(v["mode"]["targets"]))
         if len(hit) != 1:
             raise Unsupported("its body couldn't be told apart")
         old, whole = hit[0], self.shapes()[hit[0]]
         planes = []
-        for p in picks(v["mode"]["tools"]["tools"]):
+        tools = v["mode"]["tools"]
+        if tools["kind"] == "plane":
+            refs = [i["reference"] for i in tools.get("inputs") or []]
+            if len(refs) != 1 or refs[0]["kind"] != "picks" or tools.get("after"):
+                raise Unsupported("its plane couldn't be read")
+            tools = refs[0]["value"]
+        else:
+            tools = tools["tools"]
+        for p in picks(tools):
+            base = {"xy_plane": "XY", "xz_plane": "XZ", "yz_plane": "YZ"}.get((p["target"].get("value") or {}).get("entity")) if p["target"]["kind"] == "principal" else None
+            flat = (p.get("witness") or {}).get("surface") or {}
+            if base:
+                planes.append((f"Plane.{base}", getattr(Plane, base)))
+                continue
+            if p["target"]["kind"] == "native" and flat.get("kind") == "plane" and flat.get("u_axis"):
+                planes.append(self.plane({"plane": {"resolved": {"origin": flat["origin"], "x_axis": flat["u_axis"], "z_axis": flat["normal"]}}}))
+                continue
             e = self.entities.get(p["target"].get("value")) if p["target"]["kind"] == "sketch_entity" else None
             if e is None or self.geometry(e)["kind"] != "line" or e["sketch"] not in self.sk:
-                raise Unsupported("its tool isn't a sketch line")
+                raise Unsupported("its tool isn't a sketch line or a flat face")
             sk, g = self.sk[e["sketch"]], self.geometry(e)["value"]
             a, b = (sk["plane"].from_local_coords((*uv(g[k]), 0)) for k in ("start", "end"))
             line = sk["lines"][e["id"]]
