@@ -1,7 +1,7 @@
 # CAAD — Importing Fusion designs
 
 **Date:** 2026-12-26
-**Status:** First version built (this fork): `caad import`, for the PC service
+**Status:** First version built (this fork): `caad import` and the **Import** button, with the PC service
 **Part of:** [04 — Roadmap](04-roadmap.md); builds on [05 — Feature model](05-feature-model.md), [06 — Sketches](06-sketches.md) and [08 — Parts and mates](08-parts-and-mates.md)
 
 ## Problem

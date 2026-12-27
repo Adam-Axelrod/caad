@@ -10,6 +10,7 @@ import { History } from "./history";
 import { icon } from "./icons";
 import { PALETTE, partToken } from "./colors";
 import { Kernel, type Assembly, type BuildResult, type ExportResult, type Feature, type FeatureGrip, type ImportChoices, type ImportSource, type Kind, type Mate, type SelectInfo } from "./kernel";
+import { FUSION_FILES, ImportCard, isFusion } from "./import";
 import { Conflict, SERVICE, ServiceWorkspace } from "./service";
 import { canOpenFolders, canReopen, examples, forgetFolder, indexWorkspace, openFolder, projectFile, projectOf, recentFolders, rememberFolder, reopen,
   solidParts, STEP, type Recent, type ScannedFile, type Workspace, type WorkspaceIndex } from "./project";
@@ -409,6 +410,7 @@ const files = new FilesPanel($("parts"), {
   insertTarget: (path) => insertTarget(path),
   insert: (path, part) => insertFrom(path, part),
   importStep: (root) => importStep(root),
+  importFusion: SERVICE === null ? undefined : (root) => pickImport(root, FUSION_FILES),
   hoverPart: (path, part) => viewer.hoverPart(path === state.path ? part : null),
 });
 
@@ -1012,14 +1014,13 @@ async function insertStep(file: string, at: { x: number; y: number } | HTMLEleme
 }
 
 /** A STEP file from your computer, copied into the imports/ of the project at `root` (it stays self-contained and versioned), asking before replacing one: its workspace path, or null. */
-function importStepFile(root: string): Promise<string | null> {
+function importStepFile(root: string, given?: File): Promise<string | null> {
   const ws = state.workspace;
   if (!ws) return Promise.resolve(null);
   return new Promise((done) => {
     const input = Object.assign(document.createElement("input"), { type: "file", accept: ".step,.stp" });
     input.oncancel = () => done(null);
-    input.onchange = async () => {
-      const file = input.files?.[0];
+    const take = async (file?: File) => {
       if (!file) { done(null); return; }
       const name = file.name.replace(/[^\w.-]+/g, "_");
       if (!STEP.test(name)) { say(`${file.name} isn't a STEP file (.step or .stp).`, true); done(null); return; }
@@ -1034,8 +1035,47 @@ function importStepFile(root: string): Promise<string | null> {
       if (state.path) await syncProject(state.path);
       done(to);
     };
+    const failed = (e: unknown) => { say((e as Error).message, true); done(null); };
+    input.onchange = () => { take(input.files?.[0]).catch(failed); };
+    if (given) { take(given).catch(failed); return; }
     input.click();
   });
+}
+
+// --- Import: Fusion designs (src/import.ts), and STEP files, from a button or dropped on the view ---
+
+const imports = new ImportCard($("import-card"), {
+  finished: async (paths) => {
+    await refreshBrowser();
+    if (state.path) await syncProject(state.path);
+    const last = paths[paths.length - 1];
+    if (last && !sketcher.active && !featureDialog.open && !planePicker) await openPart(last); // else the card's Open
+  },
+  open: (path) => { openPart(path); },
+});
+
+/** The project an import goes into: the open design's, else the first. */
+function importProject(): string | null {
+  const p = (state.path ? projectOf(state.index, state.path) : undefined) ?? state.index.projects[0];
+  if (!p) say("Make a project first: Files, New, New project.", true);
+  return p ? p.root : null;
+}
+
+function pickImport(root: string | null, accept: string) {
+  if (root === null) return;
+  const input = Object.assign(document.createElement("input"), { type: "file", accept, multiple: true });
+  input.onchange = () => importFiles(root, [...(input.files ?? [])]);
+  input.click();
+}
+
+/** Bring in files from this computer: Fusion designs become designs, a STEP file goes to imports/. */
+async function importFiles(root: string, given: File[]) {
+  const fusion = given.filter((f) => isFusion(f.name)), step = given.filter((f) => STEP.test(f.name));
+  if (fusion.length && SERVICE === null) say("Fusion designs need CAAD's PC service (service/README.md). From Fusion, a STEP file works here, without its timeline.", true);
+  else if (fusion.length) await imports.start(root, fusion);
+  else if (step.length === 1) await importStep(root, step[0]);
+  else if (step.length) say("Import one STEP file at a time.", true);
+  else if (given.length) say(`${given[0].name} can't be imported: it takes ${SERVICE === null ? "" : "Fusion designs (.f3z, .f3d) and "}STEP files.`, true);
 }
 
 /** Insert part's *From your computer…*: copied into imports/, then inserted. */
@@ -1047,8 +1087,8 @@ async function pickStep(at: { x: number; y: number } | HTMLElement) {
 }
 
 /** The Files tree's *Import STEP file…*: into the project's imports/ only; the message offers to insert it into the open design. */
-async function importStep(root: string) {
-  const to = await importStepFile(root);
+async function importStep(root: string, given?: File) {
+  const to = await importStepFile(root, given);
   if (!to) return;
   const into = insertTarget(to);
   message(`Imported ${to.split("/").pop()} into ${root ? `${root}/` : ""}imports/${into ? ": a design can insert it now" : ""}`,
@@ -1648,6 +1688,11 @@ register({
   title: "A part of another design (linked) or a STEP file, as a part of its own, at the rollback bar",
   enabled: hasPart, run: (anchor) => insertCommand(anchor),
 });
+if (SERVICE !== null) register({
+  id: "import", label: "Import", icon: "fileBox", mode: "part", toolbar: "more",
+  title: "A Fusion design (.f3z or .f3d) with its timeline, as a new design, or a STEP file. You can also drop the file on the view",
+  enabled: () => !!state.workspace && !imports.running, run: () => pickImport(importProject(), `${FUSION_FILES},.step,.stp`),
+});
 register({
   id: "export", label: "Export", icon: "download", mode: "part", toolbar: "more", title: "STEP or STL, into the project's exports/",
   enabled: hasPart,
@@ -1889,11 +1934,18 @@ async function showStart() {
   refreshCommands();
 }
 
-// Drop a folder on the page to open it.
+// Drop a folder on the page to open it, or a file to import it.
 $("view").addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); $("start").classList.add("dragging"); } });
 $("view").addEventListener("dragleave", () => $("start").classList.remove("dragging"));
 $("view").addEventListener("drop", async (e) => {
   $("start").classList.remove("dragging");
+  const dropped = [...(e.dataTransfer?.files ?? [])];
+  if (state.workspace?.writable && dropped.some((f) => isFusion(f.name) || STEP.test(f.name))) {
+    e.preventDefault();
+    const root = importProject();
+    if (root !== null) importFiles(root, dropped);
+    return;
+  }
   const item = [...(e.dataTransfer?.items ?? [])].find((i) => i.kind === "file");
   if (!item || !("getAsFileSystemHandle" in item)) return;
   e.preventDefault();
@@ -1906,7 +1958,10 @@ $("view").addEventListener("drop", async (e) => {
 });
 
 async function startUp() {
-  if (SERVICE !== null) return setWorkspace(new ServiceWorkspace());
+  if (SERVICE !== null) {
+    await setWorkspace(new ServiceWorkspace());
+    return imports.resume();
+  }
   const last = remember("caad.last");
   if (last === "examples") return setWorkspace(examples());
   if (last === "folder") {

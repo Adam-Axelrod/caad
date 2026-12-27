@@ -84,6 +84,9 @@ code { font-family: var(--mono); }
 .tool.primary { background: var(--accent); color: var(--on-accent); min-width: 66px; }
 .tool:disabled { opacity: .4; }
 .tool-sep { width: 1px; height: 26px; margin: 0 4px; background: var(--line); }
+/* smaller windows: closer together, then only the icons (their tooltips have the names) */
+@media (max-width: 1520px) { .tool { min-width: 44px; padding: 2px 4px; } }
+@media (max-width: 1380px) { .tool { min-width: 38px; } .tool:not(.primary) span { display: none; } }
 #topbar .spacer { flex: 1; }
 .agent-pill { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px 0 10px; border: 0; border-radius: 999px; background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: var(--fs-s); }
 .agent-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
@@ -262,6 +265,21 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 #status .bad { color: var(--err); }
 #overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 10px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; color: var(--muted); box-shadow: var(--shadow); }
 #messages { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 4; }
+#import-card { position: absolute; right: 14px; bottom: 14px; z-index: 5; width: min(340px, calc(100% - 28px)); max-height: min(60%, 460px); display: flex; flex-direction: column; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow); font-size: var(--fs-s); }
+#import-card[hidden] { display: none; }
+#import-card header { display: flex; align-items: center; gap: 8px; padding: 10px 8px 6px 14px; }
+#import-card header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-m); }
+#import-card header .i { color: var(--accent); }
+#import-card .body { padding: 0 14px 10px; overflow: auto; line-height: 1.45; }
+#import-card p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#import-card .error { color: var(--err); }
+#import-card progress { display: block; width: 100%; height: 6px; margin: 4px 0 8px; accent-color: var(--accent); }
+#import-card ul { margin: 0 0 8px; padding: 0; list-style: none; }
+#import-card li { padding: 5px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+#import-card li small { display: block; color: var(--muted); font-size: inherit; }
+#import-card summary { cursor: pointer; margin-bottom: 6px; color: var(--muted); }
+#import-card footer { display: flex; gap: 8px; padding: 0 14px 12px; }
+#import-card footer .btn { flex: 1; }
 .message { display: flex; align-items: center; gap: 14px; max-width: min(640px, 70vw); padding: 8px 10px 8px 14px; border-radius: 10px; background: var(--text); color: var(--panel); box-shadow: var(--shadow); font-size: var(--fs-s); animation: rise .18s ease-out; }
 .message span { white-space: pre-wrap; }
 .message.error { background: var(--err); color: #fff; }

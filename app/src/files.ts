@@ -45,6 +45,8 @@ export type FilesHost = {
   insert: (path: string, part?: string) => void;
   /** Copy a STEP file from the computer into the project's imports/ (no design changes). */
   importStep: (root: string) => void;
+  /** Import a Fusion design into the project (only with the PC service). */
+  importFusion?: (root: string) => void;
   /** Mark a part of the open design in the view (null: none). */
   hoverPart: (path: string, part: string | null) => void;
 };
@@ -249,6 +251,7 @@ export class FilesPanel {
         { label: "New design", icon: "part", meta: "designs/", run: () => this.newFile(root, "design") },
         { label: "New shared code", icon: "fileCode", meta: ".py", run: () => this.newFile(root, "shared") },
         { label: "Import STEP file…", icon: "import", meta: "imports/", run: () => this.host.importStep(root) },
+        ...this.fusionItem(root),
         "-",
         { label: "Rename", icon: "rename", key: "f2", disabled: root === "", run: () => this.rename(li) },
         { label: "Duplicate", icon: "copy", disabled: root === "", run: () => this.duplicate(root) },
@@ -256,6 +259,11 @@ export class FilesPanel {
         { label: "Delete project", icon: "trash", danger: true, disabled: root === "", meta: plural(n, "file"), run: () => this.remove(root) },
       ] }]);
     }
+  }
+
+  private fusionItem(root: string): MenuItem[] {
+    const go = this.host.importFusion;
+    return go ? [{ label: "Import Fusion design…", icon: "import", meta: "designs/", run: () => go(root) }] : [];
   }
 
   /** The New menu (the tree's header): what can be made where you are. */
@@ -268,6 +276,7 @@ export class FilesPanel {
       { label: "New design", icon: "part" as IconName, meta: "designs/", run: () => this.newFile(project.root, "design") },
       { label: "New shared code", icon: "fileCode" as IconName, meta: ".py", run: () => this.newFile(project.root, "shared") },
       { label: "Import STEP file…", icon: "import" as IconName, meta: "imports/", run: () => this.host.importStep(project.root) },
+      ...this.fusionItem(project.root),
     ] });
     sections.push({ header: "In the workspace", items: [{ label: "New project…", icon: "folder" as IconName, run: () => this.host.newProject(),
       disabled: idx.projects.some((p) => p.root === "") }] });

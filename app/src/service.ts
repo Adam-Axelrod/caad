@@ -22,6 +22,22 @@ async function call(method: string, name: string, params: Record<string, string>
   return res;
 }
 
+/** A Fusion file being imported on the PC (service/imports.mjs), or the last one that was. */
+export type ImportJob = {
+  id: number; name: string; project: string; state: "running" | "done" | "failed" | "stopped"; error: string | null;
+  progress: { design: string; step: string; at: number; of: number } | null;
+  /** The designs written, the imported one last: what each is missing, and whether its bodies are as in Fusion. */
+  result: { report: string; designs: { path: string; name: string; steps: number; missing: [string, string][]; partly: [string, string][]; bodies: [string, boolean][]; shapes: string[] }[] } | null;
+};
+export const importJob = async (): Promise<ImportJob | null> => (await call("GET", "import")).json();
+/** Import a Fusion file into a project; `files`: the design first, then designs it links to. */
+export async function startImport(project: string, files: File[]): Promise<ImportJob> {
+  const form = new FormData();
+  for (const f of files) form.append("file", f, f.name);
+  return (await call("POST", "import", { project }, form)).json();
+}
+export const stopImport = async (id: number): Promise<ImportJob> => (await call("POST", "import/stop", { id: String(id) })).json();
+
 const fromBase64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 function toBase64(data: Uint8Array): string {
   let s = "";

@@ -2,7 +2,7 @@
 // Needs service/.venv (service/setup.sh) and the built app (npm run build); skipped without them.
 import { after, test } from "node:test";
 import { execFile, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +23,16 @@ else {
   symlinkSync(outside, join(ws, "link"));
   const port = await new Promise((resolve) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
   writeFileSync(join(dir, "config/config.json"), JSON.stringify({ workspace: ws, port, interfaces: [], autocommit: false }));
-  const env = { ...process.env, CAAD_CONFIG: join(dir, "config") };
+  const cadmpeg = join(dir, "cadmpeg"); // reads the files tests/fusion.py writes: `cadmpeg dump|convert FILE -o OUT`
+  writeFileSync(cadmpeg, `#!/usr/bin/python3
+import json, sys, time
+try: d = json.load(open(sys.argv[2]))
+except ValueError: sys.exit("not a Fusion file")
+time.sleep(d.get("wait", 0))
+open(sys.argv[4], "w").write(json.dumps(d["doc"]) if sys.argv[1] == "dump" else d["step"])
+`);
+  chmodSync(cadmpeg, 0o755);
+  const env = { ...process.env, CAAD_CONFIG: join(dir, "config"), CAAD_CADMPEG: cadmpeg };
   const server = spawn(process.execPath, ["--no-warnings", join(APP, "service/server.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
   const url = `http://127.0.0.1:${port}/`;
   await new Promise((resolve, reject) => { server.stdout.on("data", (d) => /CAAD on/.test(d) && resolve()); server.once("exit", () => reject(new Error("the service stopped"))); });
@@ -127,6 +136,41 @@ else {
     await page.waitForFunction(() => window.caad.state.files.some((f) => f.path.endsWith("knob.py")), { timeout: 10_000 });
     rmSync(path);
     await page.waitForFunction(() => !window.caad.state.files.some((f) => f.path.endsWith("knob.py")), { timeout: 10_000 });
+  });
+
+  step("a Fusion design is imported with the button, next to one with its name, and opens", async () => {
+    const plate = join(dir, "Test Plate.f3d"), card = () => page.$eval("#import-card", (e) => e.innerText);
+    await new Promise((resolve, reject) => execFile(PYTHON, [join(APP, "tests/fusion.py"), plate], (e) => e ? reject(e) : resolve()));
+    const designs = () => readdirSync(join(project, "designs"));
+    for (const name of ["test_plate", "test_plate_2"]) { // never in place of what is there
+      const [chooser] = await Promise.all([page.waitForFileChooser(), page.click('[data-command="import"]')]);
+      await chooser.accept([plate]);
+      await page.waitForFunction((n) => window.caad.state.path === `caad-examples/designs/${n}.py`, { timeout: 60_000 }, name);
+      check(designs().includes(`${name}.py`), "written", designs());
+    }
+    await page.waitForFunction(() => window.caad.state.result?.ok, { timeout: 20_000 });
+    const text = await card();
+    check(/4 of 5 steps came across/.test(text) && /same as in Fusion/.test(text) && /1 step missing/.test(text) && /Sweep1/.test(text), "the card says what is missing", text);
+    await app.shot("service-import.png");
+    await page.click("#import-card .btn");
+    check(await page.$eval("#import-card", (e) => e.hidden), "and closes");
+    // Dropped on the view: one that can't be read, then one that is stopped, also after the page is loaded again
+    const drop = (name, text) => page.evaluate((n, t) => { const d = new DataTransfer(); d.items.add(new File([t], n)); document.getElementById("view").dispatchEvent(new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true })); }, name, text);
+    const before = designs().length;
+    await drop("broken.f3z", "nothing");
+    await page.waitForFunction(() => /can't read broken\.f3z: not a Fusion file/.test(document.getElementById("import-card").innerText), { timeout: 20_000 });
+    await drop("Slow.f3d", JSON.stringify({ ...JSON.parse(readFileSync(plate, "utf8")), wait: 60 }));
+    await page.waitForFunction(() => /Reading the file/.test(document.getElementById("import-card").innerText), { timeout: 20_000 });
+    check((await api("POST", "import?project=caad-examples", { body: new FormData() })).status === 409, "one at a time");
+    await page.reload();
+    await page.waitForFunction(() => /Slow\.f3d/.test(document.getElementById("import-card").innerText), { timeout: 30_000 });
+    await page.click("#import-card .btn");
+    await page.waitForFunction(() => document.getElementById("import-card").hidden, { timeout: 10_000 });
+    check((await (await api("GET", "import")).json()).state === "stopped" && designs().length === before, "nothing was written", designs());
+    check((await api("POST", "import?project=../outside", { body: (() => { const f = new FormData(); f.append("file", new Blob(["x"]), "x.f3d"); return f; })() })).status === 400, "not outside the workspace");
+    for (const n of ["test_plate", "test_plate_2"]) rmSync(join(project, `designs/${n}.py`));
+    await page.evaluate(() => window.caad.openPart("caad-examples/designs/bracket.py"));
+    await size(0, 60);
   });
 
   step("the caad command: check, render, export; an error is an error", async () => {

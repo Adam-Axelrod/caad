@@ -44,8 +44,7 @@ ROOT = CONFIG["workspace"]
 
 
 def fail(text):
-    print(text, file=sys.stderr)
-    raise SystemExit(1)
+    raise SystemExit(text)  # printed as an error; the exit code is 1
 
 
 def read(path):
@@ -186,6 +185,17 @@ def export(a):
 
 def fusion(a):
     """A Fusion file as designs of a project (docs/13)."""
+    if not a.json:
+        return bring_in(a)
+    try:
+        return bring_in(a)
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(json.dumps({"error": e.code}), flush=True)
+        raise
+
+
+def bring_in(a):
     if not os.path.isfile(a.file) or not a.file.lower().endswith((".f3d", ".f3z")):
         fail(f"{a.file} is no Fusion file (.f3d or .f3z)")
     folder = os.path.join(ROOT, a.project) if a.project else next((os.path.dirname(p) for p in walk() if os.path.basename(p) == "pyproject.toml" and project_of(p)), None)
@@ -194,8 +204,12 @@ def fusion(a):
     sys.path.insert(0, HERE)
     import fusion_import as importer
     from kernel_native import load
+    tell = (lambda **line: print(json.dumps(line), flush=True)) if a.json else (lambda **line: None)
+    importer.progress = lambda design, step, at, of: tell(progress={"design": design, "step": step, "at": at, "of": of})
+    there = os.path.join(folder, "designs")
+    taken = {n[:-3] for n in os.listdir(there) if n.endswith(".py")} if a.json and os.path.isdir(there) else ()  # the page's: never in place of one
     doc, step = importer.decode(a.file)
-    files, designs = importer.convert(load(), doc, step, a.name or os.path.splitext(os.path.basename(a.file))[0], a.linked)
+    files, designs = importer.convert(load(), doc, step, a.name or os.path.splitext(os.path.basename(a.file))[0], a.linked, taken)
     paths = {os.path.join(folder, "designs", f"{n}.py"): src for n, src in files.items()}
     paths |= {os.path.join(folder, *rel.split("/")): data for d in designs for rel, data in d.imports.items()}
     there = [os.path.relpath(p, ROOT) for p in paths if os.path.exists(p)]
@@ -205,6 +219,14 @@ def fusion(a):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
             f.write(data if isinstance(data, bytes) else data.encode())
+    if a.json:
+        rel = lambda name: os.path.relpath(os.path.join(folder, "designs", f"{name}.py"), ROOT).replace(os.sep, "/")
+        tell(result={"report": importer.report(designs), "designs": [{"path": rel(d.name), "name": d.name, "steps": len(d.steps),
+            "missing": [[s, "; ".join(notes)] for s, state, notes in d.steps if state == "missing"],
+            "partly": [[s, "; ".join(notes)] for s, state, notes in d.steps if state != "missing" and notes],
+            "bodies": [[part, bool(same)] for part, _, _, same in d.result],
+            "shapes": [p for p, held in d.parts.items() if held & set(d.shapes_only)]} for d in designs]})
+        return 0
     print(importer.report(designs))
     print("Written: " + ", ".join(os.path.relpath(p, ROOT) for p in paths))
     return 0 if all(s[1] != "missing" for d in designs for s in d.steps) and all(x[3] for d in designs for x in d.result) else 1
@@ -295,7 +317,8 @@ def main():
     command("render", render, design, (["-o", "--out"], {}), (["--width"], {"type": int}), (["--height"], {"type": int}),
             (["--view"], {"default": "sheet", "choices": ["sheet", "iso", "back-iso", "below", "front", "back", "right", "left", "top", "bottom"]}))
     command("export", export, design, (["--format"], {"default": "stl", "choices": ["stl", "step", "3mf"]}), (["--part"], {}))
-    command("import", fusion, (["file"], {}), (["linked"], {"nargs": "*"}), (["--project"], {}), (["--name"], {}), (["--force"], {"action": "store_true"}))
+    command("import", fusion, (["file"], {}), (["linked"], {"nargs": "*"}), (["--project"], {}), (["--name"], {}), (["--force"], {"action": "store_true"}),
+            (["--json"], {"action": "store_true", "help": argparse.SUPPRESS}))  # for the service: progress and result as JSON lines
     command("tool", tool, (["name"], {}), (["arguments"], {"nargs": "?", "default": "{}"}))
     command("guide", guide, (["section"], {"nargs": "?"}))
     command("url", url)

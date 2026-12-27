@@ -55,6 +55,9 @@ corner = (Align.MIN, Align.MIN, Align.MIN)
 solid = Pos(0, 0, 2) * Box(40, 20, 10, align=corner) - Pos(10, 10, 0) * Cylinder(3, 7, align=(Align.CENTER, Align.CENTER, Align.MIN))
 solid = chamfer(solid.edges().filter_by(Axis.Z).group_by(Axis.X)[0].sort_by(Axis.Y)[0], 1)
 export_step(solid, path := os.path.join(__import__("tempfile").gettempdir(), "fusion.step"))
+if len(sys.argv) > 1:  # for service.test.mjs: this design as a file its stand-in for cadmpeg reads
+    json.dump({"doc": doc, "step": open(path).read()}, open(sys.argv[1], "w"))
+    sys.exit()
 files, designs = fi.convert(kernel, doc, open(path, "rb").read(), "Test Plate")
 source = files["test_plate"]
 wider = kernel.run(source.replace("width = 40", "width = 60"), "designs/test_plate.py")

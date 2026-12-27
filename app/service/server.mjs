@@ -14,6 +14,7 @@ import { WebSocketServer } from "ws";
 import { loadConfig } from "./config.mjs";
 import { Files, HttpError } from "./files.mjs";
 import { autocommit } from "./history.mjs";
+import { Imports } from "./imports.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -27,6 +28,7 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", "
 const config = loadConfig();
 await mkdir(config.workspace, { recursive: true });
 const files = new Files(config.workspace);
+const imports = new Imports(files, PYTHON);
 if (!existsSync(join(DIST, "index.html"))) { console.error("The app isn't built yet: run service/setup.sh"); process.exit(1); }
 
 // --- Who may use it: opening a design runs its Python, so every request needs the token -----------------------------
@@ -159,6 +161,12 @@ async function api(req, res, url) {
   if (call === "DELETE file") return json(res, await files.remove(path));
   if (call === "POST folder") { await files.folder(path); return json(res, {}); }
   if (call === "POST rename") { await files.rename(path, url.searchParams.get("to")); return json(res, {}); }
+  if (call === "GET import") return json(res, imports.job);
+  if (call === "POST import") {
+    const form = await new Response(await body(req), { headers: { "content-type": req.headers["content-type"] ?? "" } }).formData().catch(() => { throw new HttpError(400, "Not a form with files"); });
+    return json(res, await imports.start(url.searchParams.get("project") ?? "", form.getAll("file").filter((f) => typeof f !== "string")));
+  }
+  if (call === "POST import/stop") return json(res, imports.stop(Number(url.searchParams.get("id"))));
   if (call === "POST tool") return json(res, await callTool(JSON.parse(await body(req))));
   throw new HttpError(404, "No such call");
 }
@@ -235,4 +243,4 @@ listen();
 setInterval(listen, 15_000);
 if (config.autocommit) autocommit(files, { push: config.autopush === true });
 
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { for (const ws of sockets.clients) ws.terminate(); spare?.stop(); setTimeout(() => process.exit(0), 200); });
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { for (const ws of sockets.clients) ws.terminate(); spare?.stop(); if (imports.job) imports.stop(imports.job.id); setTimeout(() => process.exit(0), 200); });

@@ -2653,8 +2653,9 @@ class Design:
             before.append([[p, list(c)] for p, c in self.blocks])
             first_joint.append(len(self.steps))
             yield from late
-        for f in joints_last():
+        for at, f in enumerate(joints_last()):
             self.now = f["id"]
+            progress(self.name, f["name"], at, len(self.order))
             quick = f["definition"]["operation"]["kind"] in ("stored", "place", "datum", "native", "joint")
             try:
                 if f["id"] in self.rolled:
@@ -2856,9 +2857,13 @@ def at_code(p):
 
 # --- A whole file ----------------------------------------------------------------------------------
 
-def convert(kernel, doc, step, name, linked=()):
+def progress(design, step, at, of):
+    """Called before each step of a timeline; the command sets its own."""
+
+
+def convert(kernel, doc, step, name, linked=(), taken=()):
     """{file name: source} and the designs, components first. A design's `imports` are the STEP files it needs. `linked`:
-    the files of the designs it links to (and of those they link to), named as in Fusion; an .f3z has them inside."""
+    the files of the designs it links to (and of those they link to), named as in Fusion; an .f3z has them inside. `taken`: names of designs that are there already."""
     import build123d
     read, kept = build123d.import_step, {}
 
@@ -2868,7 +2873,7 @@ def convert(kernel, doc, step, name, linked=()):
             kept[key] = read(path)
         return copy.copy(kept[key])
     build123d.import_step = import_step
-    project = Project(linked)
+    project = Project(linked, taken)
     try:
         return converted(kernel, doc, step, name, project)
     finally:
@@ -2880,8 +2885,8 @@ def convert(kernel, doc, step, name, linked=()):
 class Project:
     """What the designs of one import share."""
 
-    def __init__(self, linked):
-        self.files, self.imports, self.taken, self.designs = {}, {}, set(), []
+    def __init__(self, linked, taken=()):
+        self.files, self.imports, self.taken, self.designs = {}, {}, set(taken), []
         self.linked = {plain(os.path.splitext(os.path.basename(p))[0]): p for p in linked}
         self.read = {}  # path -> its design, None while it is being read
         self.tryout = Tryout() if hasattr(os, "fork") else None
