@@ -126,16 +126,20 @@ f3 = [feature("S1", "sketch", {}),
       feature("Feet", "pattern", {"seeds": {"kind": "bodies", "bodies": bodies("foot")}, "layout": {"kind": "linear", "value": {"first": {"direction": {"resolved": at(1, 0, 0)}, "run": run_("pitch", "n3", "n10")}}}}),
       feature("Other", "pattern", {"seeds": {"kind": "bodies", "bodies": bodies("foot"), "join": False}, "layout": {"kind": "mirror", "value": {"plane": {"resolved": {"origin": at(0, 0, 0), "normal": at(0, 1, 0)}}}}})]
 made = {"Turn": ["hub"], "Plate": ["plate"], "Rib": ["gone"], "Foot": ["foot"], "Feet": ["foot1", "foot2"], "Other": ["foot3"]}
-left, states = [], []  # the bodies after each step, as changes back from the end
-for f in f3:
-    left = [b for b in left if not (f["id"] == "Join" and b == "gone")] + made.get(f["id"], [])
-    states.append((f["id"], list(left)))
-evaluations = []
-for n, (i, had) in enumerate(states[:-1]):
-    later = states[n + 1][1]
-    evaluations.append({"id": f"e{n}", "scope": "f3d:model:product-definition#root", "of": {"kind": "state", "value": {"kind": "after", "value": {"kind": "feature", "value": i}}},
-        "content": {"base": {"kind": "evaluation", "value": f"e{n + 1}"} if n < len(states) - 2 else {"kind": "current", "value": {"kind": "after", "value": {"kind": "feature", "value": states[-1][0]}}},
-                    "delta": {"records": {"bodies": [{"id": b} for b in had if b not in later]}, "removed": [{"kind": "body", "value": b} for b in later if b not in had]}}})
+def history(features, made, lost):
+    """What cadmpeg says of the bodies after each step: as changes back from the end. made/lost: {step: [bodies]}."""
+    left, states, out = [], [], []
+    for f in features:
+        left = [b for b in left if b not in lost.get(f["id"], [])] + made.get(f["id"], [])
+        states.append((f["id"], list(left)))
+    after = lambda i: {"kind": "after", "value": {"kind": "feature", "value": i}}
+    for n, (i, had) in enumerate(states[:-1]):
+        later = states[n + 1][1]
+        out.append({"id": f"e{n}", "scope": "f3d:model:product-definition#root", "of": {"kind": "state", "value": after(i)},
+            "content": {"base": {"kind": "evaluation", "value": f"e{n + 1}"} if n < len(states) - 2 else {"kind": "current", "value": after(states[-1][0])},
+                        "delta": {"records": {"bodies": [{"id": b} for b in had if b not in later]}, "removed": [{"kind": "body", "value": b} for b in later if b not in had]}}})
+    return out
+evaluations = history(f3, made, {"Join": ["gone"]})
 count = lambda i, v: {**param(i, i, v, str(v), {"value": "S1"}), "kind": {"kind": "quantity", "value": {"length": 1, "angle": 0}}}
 ends = [(n, b) for n, b in (("Hub", "hub"), ("Plate", "plate"), ("Foot", "foot"), ("Foot (1)", "foot1"), ("Foot (2)", "foot2"), ("Foot (3)", "foot3"))]
 planes = {"s1": XZ, "s2": XZ, **{f"s{i}": XY for i in (3, 4, 5, 6)}}
@@ -179,4 +183,27 @@ frame = Pos(0, 40, 0) * Box(30, 20, 5, align=corner) - Pos(2, 42, 0) * Box(26, 1
 export_step(Compound(children=[arm.solid(), frame.solid(), (Cylinder(6, 4, align=low) - Pos(4, 0, 0) * Cylinder(1, 4, align=low)).solid()]), path)
 files4, designs4 = fi.convert(kernel, doc4, open(path, "rb").read(), "Assembly")
 cart = {"src": files4["assembly"], "steps": designs4[0].steps, "result": designs4[0].result, "imports": sorted(designs4[0].imports)}
-print(json.dumps({"hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
+
+# Bodies copied, moved and removed; one whose step can't be written; one Fusion hides; a step after the timeline marker
+f5 = [feature("S1", "sketch", {}), extrude("Block", area("s1", *sides("a")), at_origin, amount("n5"), new),
+      feature("Copy", "extract", {"source": bodies("block")}),
+      feature("Shift", "transform_bodies", {"bodies": bodies("twin"), "transformation": {"resolved": moved(60, 0, 5, math.radians(90))}, "mode": {"kind": "move"}}),
+      feature("S2", "sketch", {}), extrude("Spare", area("s2", *sides("b")), at_origin, amount("n5"), new),
+      feature("Drop", "delete_bodies", {"bodies": bodies("spare"), "retain": "delete_selected"}),
+      feature("Blend", "loft", {}), feature("S4", "sketch", {}), extrude("Tool", area("s4", *sides("d")), at_origin, amount("n5"), new),
+      feature("Weld", "combine", {"target": bodies("lump"), "tools": bodies("tool"), "op": {"kind": "join"}, "tools_after": "consumed"}),
+      feature("S3", "sketch", {}), extrude("Notch", area("s3", *sides("c")), at_origin, amount("n5"), cut("twin")), extrude("Late", area("s2", *sides("b")), at_origin, amount("n5"), new)]
+doc5 = {**doc, "geometry": {"bodies": [{"id": b, "kind": "solid", "name": n, "visible": b != "old"} for b, n in (("block", "Block"), ("twin", "Twin"), ("lump", "Lump"), ("old", "Old"))]}, "design": {
+    "parameters": [count("n5", 5)], "sketches": [{"id": s, "owner": s.upper(), "plane": {"resolved": XY if s != "s3" else {**XY, "origin": at(0, 0, 5)}}} for s in ("s1", "s2", "s3", "s4")],
+    "sketch_entities": quad("s1", "a", 0, 0, 20, 10) + quad("s2", "b", 0, 40, 5, 5) + quad("s3", "c", 50, 0, 4, 4) + quad("s4", "d", 0, 60, 5, 5), "sketch_constraints": [], "features": f5,
+    "evaluations": history(f5[:-1], {"Block": ["block"], "Copy": ["twin"], "Spare": ["spare"], "Blend": ["lump"], "Tool": ["tool"]}, {"Drop": ["spare"], "Weld": ["tool"]}),
+    "containers": [{"kind": "ordered", "value": {"kind": "timeline", "rollback": {"kind": "before", "value": {"kind": "feature", "value": "Late"}}, "members": [{"kind": "feature", "value": f["id"]} for f in f5]}}]}}
+twin = Pos(50, 0, 5) * Box(10, 20, 5, align=corner) - Pos(50, 0, 5) * Box(4, 4, 5, align=corner)
+export_step(Compound(children=[Solid.make_box(20, 10, 5), twin.solid(), Solid.make_cylinder(3, 8, Plane((0, 80, 0))), Solid.make_box(2, 2, 2, Plane((90, 90, 0)))]), path)
+files5, designs5 = fi.convert(kernel, doc5, open(path, "rb").read(), "Blocks")
+away = {"src": files5["blocks"], "steps": designs5[0].steps, "result": designs5[0].result, "report": fi.report(designs5), "imports": sorted(designs5[0].imports)}
+# What is worked out once for a shape isn't taken over by a moved copy of it
+one = Solid.make_box(1, 1, 1)
+fi.box(one), fi.measures(one)
+apart = [fi.overlap(one, one.moved(Location((5, 0, 0)))), fi.box(one.moved(Location((5, 0, 0))))[0][0]]
+print(json.dumps({"away": away, "apart": apart, "hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))

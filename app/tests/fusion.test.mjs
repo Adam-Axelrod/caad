@@ -55,5 +55,16 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.doesNotMatch(cart.src, /^place\(/m, "the joints place the parts");
   assert.match(cart.src, /extrude\(wall\(sk1\.sketch, 2\), amount=5\)/, "a thin extrude");
   assert.deepEqual(cart.result.map((r) => r[3]), [true, true, true], JSON.stringify(cart.result));
+  const away = out.away;
+  assert.match(away.src, /with BuildPart\(\) as twin:\n(.*\n)?    add\(block\.part\)/, "a copied body is a part of its own");
+  assert.match(away.src, /add\(twin\.part\.moved\(Location\(\(60, 0, 5\), \(0, 0, 90\)\)\), mode=Mode\.REPLACE\)/, "moved");
+  assert.match(away.src, /with BuildPart\(mode=Mode\.PRIVATE\) as spare:/, "a removed body is there for its steps, not in the result");
+  assert.deepEqual(Object.fromEntries(away.steps.filter((s) => s[1] !== "ok").map((s) => [s[0], s[1]])), { Blend: "missing", Weld: "missing", Late: "missing" }, away.report);
+  assert.match(away.src, /with BuildPart\(mode=Mode\.PRIVATE\) as tool:/, "used up by a step that didn't come across: not left over");
+  assert.match(away.report, /Late: it comes after the timeline marker/);
+  assert.match(away.report, /lump: only its finished shape came across/);
+  assert.match(away.report, /Not brought in: 1 hidden body,/);
+  assert.deepEqual(away.result.map((r) => r[3]), [true, true, true], away.report);
+  assert.deepEqual(out.apart, [0, 5], "a moved copy of a shape has its own box");
   assert.equal(Math.round(out.wider[0]), 60, "changing the parameter changes the part");
 });

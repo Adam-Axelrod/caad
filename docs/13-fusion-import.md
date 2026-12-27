@@ -33,6 +33,10 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Pattern of bodies | A part for each copy; its place keeps the formula, the number of parts doesn't |
 | Mirror | Of steps: `mirror(cut1, about=…)`. Of a body: into the same part, or a part of its own |
 | Combine | `add(<tool>.part, mode=…)` in the target; a tool that Fusion uses up is a `Mode.PRIVATE` part (docs/08) |
+| Copy a body | A part of its own that starts with `add(<the other>.part)` |
+| Move a body | `add(<part>.part.moved(Location(...)), mode=Mode.REPLACE)` |
+| Remove a body | The part becomes `Mode.PRIVATE`: there for its steps, not in the result |
+| Cut drawn in one component, through a body of another | The cut, moved to where that body was at the time |
 | Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
 | Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
@@ -66,9 +70,18 @@ A mate in CAAD is between geometry of two parts; a Fusion joint is between two f
 - **Which body is which.** cadmpeg lists bodies product by product and writes them to the STEP file in another order. The importer follows the STEP file's own product structure, and stops when a name doesn't agree.
 - **Which area of a sketch an extrude used**, at times. Then the areas that fit the finished part are taken, and the report says so.
 
+- **Which bodies are left.** The file keeps some that a step used up or removed. The timeline tells most of them; other hidden bodies that no step here made aren't brought in, and the report counts them.
+- **Where a component was before it was moved**, unless the position was captured or is one the file still has. A cut made there is then reported as missing.
+
+## What isn't built
+
+- A suppressed step, or one after the timeline marker: reported, not built, as in Fusion.
+- A cut in a body without a timeline (a base feature) that its STEP file has already.
+- A body whose steps didn't come across: its finished shape comes in as a STEP file, and the report says so. Steps that come later don't apply to it, since it has them already.
+
 ## Not yet
 
-- Steps: moving, copying and removing bodies; offset faces; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, loft, thread; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
+- Steps: offset faces; cut and paste; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, loft, thread; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
 - Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Holes: threads, slots, "to" a face, and the pointed bottom of a blind counterbore or countersink. Shells: walls both ways or of several thicknesses, open faces that aren't flat.
 - Splines and text in sketches; the distance between concentric arcs.

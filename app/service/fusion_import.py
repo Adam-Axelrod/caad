@@ -227,6 +227,21 @@ def picks(ref):
     raise Unsupported("its selection couldn't be read")
 
 
+def plain_value(v):
+    """A decoded option without its wrapping."""
+    if isinstance(v, dict):
+        return plain_value(v["value"]) if "value" in v else v
+    return [plain_value(x) for x in v] if isinstance(v, list) else v
+
+
+def named_bodies(v):
+    """The bodies a record names anywhere."""
+    if isinstance(v, dict):
+        own = {v["value"]} if v.get("kind") == "body" and isinstance(v.get("value"), str) else set()
+        return own.union(*(named_bodies(x) for x in v.values()))
+    return set().union(*(named_bodies(x) for x in v)) if isinstance(v, list) else set()
+
+
 def turned(p, about, angle):
     x, y, c, s = p[0] - about[0], p[1] - about[1], math.cos(angle), math.sin(angle)
     return (about[0] + x * c - y * s, about[1] + x * s + y * c)
@@ -341,6 +356,18 @@ class Design:
         self.stale = False  # code was written that isn't built yet
         self.placed = {}  # occurrence id -> [(part, transform)]
         self.where = {}  # part -> its transform, for the parts that aren't where they were drawn
+        self.from_file = set()  # bodies that come from a STEP file
+        self.shapes_only = []  # bodies whose steps didn't come across: a STEP file of what they are at the end
+        self.gone = set()  # bodies a step removed or used up: the file can still have them
+        self.hidden = {k for k, b in bodies.items() if b.get("visible") is False}  # by the user, or because a step used them up
+        self.rolled = set()  # steps after the timeline marker
+        for c in doc["design"].get("containers") or []:
+            stop = c["value"].get("rollback") or {}
+            members = [m.get("value") for m in c["value"].get("members") or []]
+            at = (stop.get("value") or {}).get("value") if stop.get("kind") == "before" else None
+            if at in members:
+                self.rolled |= set(members[members.index(at):])
+        self.order, self.used_alone = [], set()  # the timeline's features; the bodies its steps name
         self.mated = []  # the pairs of parts its mates join
         self.imports, self.base = {}, {}  # STEP files it needs; the project's other files so far
         # Components made inside this design: where each is, seen from the design
@@ -403,7 +430,7 @@ class Design:
     def attempt(self, what, later=False):
         """Run `what`, and build; undo what it wrote when it fails. later=True: what it writes can't fail, so build with a later step."""
         blocks = [[p, list(c)] for p, c in self.blocks]
-        parts, sk, used, mated = {k: set(v) for k, v in self.parts.items()}, dict(self.sk), set(self.used), list(self.mated)
+        parts, sk, used, mated, gone = {k: set(v) for k, v in self.parts.items()}, dict(self.sk), set(self.used), list(self.mated), set(self.gone)
         self.made.pop(self.now, None)
         try:
             if self.stale and not later:
@@ -414,7 +441,7 @@ class Design:
             elif self.blocks:
                 self.run()
         except Exception:
-            self.blocks, self.parts, self.sk, self.used, self.mated = blocks, parts, sk, used, mated
+            self.blocks, self.parts, self.sk, self.used, self.mated, self.gone = blocks, parts, sk, used, mated, gone
             self.made.pop(self.now, None)
             if any(p for p, _ in blocks):
                 self.run()  # the model as it was, for the next step
@@ -1223,6 +1250,54 @@ class Design:
 
     # Steps
 
+    def frame(self, component):
+        """Where a component's own coordinates are in the design (the first place it is used)."""
+        at = self.paths.get(component) or [((), UNIT)]
+        return matrix(at[0][1])
+
+    def shift(self, source, part=None, bodies=()):
+        """From the coordinates of a component to those a part (or these bodies) is in: a Location, or None when they are the same."""
+        of = {self.component.get(b) for b in (self.parts[part] if part else bodies)} - {None}
+        to = next(iter(of)) if len(of) == 1 else self.scope
+        if to == source:
+            return None
+        way = self.frame(to).inverse() * self.frame(source)
+        return None if same_place(way, matrix(UNIT)) else way
+
+    def earlier(self, part):
+        """Ways from the design's coordinates to a part's for the places its component may have had before."""
+        yield None
+        held = [matrix(m) for m in [m for at in self.paths.values() for _, m in at] + [o["transform"] for o in self.occurrences.values()]]
+        for f in self.features.values():
+            o = f["definition"]["operation"]
+            if o["kind"] == "native" and o["value"].get("kind") == "f3d:Position":
+                for k, row in (o["value"].get("native_options") or {}).items():
+                    v = plain_value(row)
+                    if k.startswith("f3d:row:") and isinstance(v, list) and len(v) > 1 and isinstance(v[1], list) and len(v[1]) == 16:
+                        held.append(matrix([[x * (10 if j == 3 else 1) for j, x in enumerate(v[1][i:i + 4])] for i in (0, 4, 8)]))  # in cm
+        for m in held:
+            yield m.inverse()
+        for a in held:
+            for b in held:
+                yield (a * b).inverse()
+
+    def has_it(self, part, tool):
+        """Is this a finished body from a STEP file, that a cut runs along the inside of?"""
+        return bool(self.parts[part] & self.from_file) and self.shapes()[part].distance_to(tool) < 1e-3
+
+    def cut_fits(self, shape, tool, part):
+        there = [self.finals[k] for k in self.parts[part] if k in self.finals]
+        took = overlap(shape, tool)
+        return bool(there) and took > 1e-6 and sum(overlap(tool, f) for f in there) < 0.01 * took
+
+    def drawn_in(self, v):
+        """The component whose coordinates a feature's profile is in: its sketch's, which can be another than its body's."""
+        ids = {p["target"]["value"]["sketch"] for p in ((v.get("profile") or {}).get("picks") or {}).get("value") or [] if p["target"]["kind"] == "sketch_region"} \
+            if ((v.get("profile") or {}).get("picks") or {}).get("kind") == "named" else set()
+        owner = next((f for f, s in self.sketch_of.items() if s["id"] in ids), self.now)
+        c = (self.features.get(owner) or {}).get("component")
+        return c if c in self.paths else self.scope
+
     def boolean(self, out, code, tool, name):
         """Write `code` (a call without its closing bracket) for each part it changes, or for new parts."""
         b = out["boolean"]
@@ -1237,7 +1312,22 @@ class Design:
         targets = b.get("targets") or {}
         hit = self.targets(self.resolved(targets)) if targets.get("kind") == "selected" else list(self.parts)
         shapes = self.shapes()
-        hit = [p for p in hit if p in shapes and (overlap(shapes[p], tool) > 1e-6 or op == "join" and touching(shapes[p], tool))]
+        ways = {p: self.shift(self.drawn_in(self.features[self.now]["definition"]["operation"].get("value") or {}), p) for p in hit}
+        for p in hit if op == "cut" else []:  # a component that has moved since: where it was, told by what the cut left
+            if p in shapes and overlap(shapes[p], tool.moved(ways[p]) if ways[p] else tool) < 1e-6:
+                ways[p] = next((w for w in self.earlier(p) if self.cut_fits(shapes[p], tool.moved(w) if w else tool, p)), ways[p])
+        moved = {p: tool.moved(w) if w else tool for p, w in ways.items()}
+        hit = [p for p in hit if p in shapes and (overlap(shapes[p], moved[p]) > 1e-6 or op == "join" and touching(shapes[p], moved[p]))]
+        if hit and any(ways[p] for p in hit):  # drawn in the coordinates of another component
+            if len(hit) > 1 and op == "join":
+                raise Unsupported("it joins bodies of several components")
+            for p in hit:
+                w = ways[p]
+                one = f"{code}, mode=Mode.PRIVATE){f'.moved({at_code(w)})' if w else ''}"
+                self.put(p, f"{tag}add({one}{', mode=' + OPS[op] if OPS[op] else ''})")
+            return
+        if not hit and op == "cut" and any(self.has_it(p, moved[p]) for p in ways if p in shapes):
+            return ["the body it cuts has no timeline of its own: its STEP file has the cut already"]
         if not hit:
             raise Unsupported("it doesn't touch any of its bodies")
         if op == "join" and len(hit) > 1:
@@ -1387,7 +1477,7 @@ class Design:
         if dry:
             return tool
         far = f"until=Until.LAST, dir={'-' if sign < 0 else ''}{sk['name']}.sketch.faces()[0].normal_at()"
-        self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={amount}'}{taper}", tool, name)
+        notes += self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={amount}'}{taper}", tool, name) or []
         return notes
 
     def axis(self, v, sk):
@@ -1932,18 +2022,43 @@ class Design:
             self.where[local] = to
             self.placed.setdefault(v["occurrence"], []).append((local, to))
 
+    def moves(self, body):
+        """Where the timeline's later steps move a body, all together."""
+        whole = UNIT
+        for i in self.order[self.order.index(self.now) + 1:] if self.now in self.order else []:
+            f = self.features[i]
+            o = f["definition"]["operation"]
+            if o["kind"] == "transform_bodies" and not self.off(f["id"]) and body in self.quietly(o["value"].get("bodies")):
+                whole = product_of(o["value"]["transformation"]["resolved"], whole)
+        return whole
+
+    def quietly(self, ref):
+        try:
+            return self.resolved(ref)
+        except Unsupported:
+            return set()
+
     def stored(self, v, name):
-        """Bodies the file has without a timeline (a base feature: a part from elsewhere): a STEP file, as one part."""
-        from build123d import Compound, export_step
+        """Bodies the file has without a timeline (a base feature: a part from elsewhere): STEP files. One part, but
+        a part of its own for each body that a later step uses by itself."""
         mine = [b for b in v.get("bodies") or [] if b in self.finals]
         if not mine:
             raise Unsupported("its bodies aren't in the finished design")
+        own = [b for b in mine if b in self.used_alone] if len(mine) > 1 else []
+        for group in [[b] for b in own] + [[b for b in mine if b not in own]]:
+            if group:
+                self.stored_part(group, name)
+
+    def stored_part(self, mine, name):
+        from build123d import Compound, export_step
+        # The file has a body where it ends up; the timeline moves it there
+        solids = [copy.copy(self.finals[b]) if is_unit(m := self.moves(b)) else self.finals[b].moved(matrix(m).inverse()) for b in mine]
         product = self.products.get(self.component.get(mine[0])) or {}
         part = py_name((self.body_names.get(mine[0]) if len(mine) == 1 else None) or product.get("source_name") or product.get("label") or product.get("part_number")
                        or (self.name if len(mine) == len(self.finals) else None) or name, self.taken, "body")
         with tempfile.TemporaryDirectory() as work:
             path = os.path.join(work, "part.step")
-            export_step(self.finals[mine[0]] if len(mine) == 1 else Compound(children=[copy.copy(self.finals[b]) for b in mine]), path)
+            export_step(solids[0] if len(mine) == 1 else Compound(children=solids), path)
             with open(path, "rb") as f:
                 data = f.read()
         if len(data) > BIGGEST:
@@ -1952,7 +2067,47 @@ class Design:
         self.imports[file] = data
         self.kernel.set_project(self.base | self.imports)
         self.parts[part] = set(mine)
+        self.from_file |= set(mine)
         self.put(part, f"# Fusion: {name}\ninsert(import_step({json.dumps(file)}){', mode=Mode.REPLACE' if len(mine) > 1 else ''})")  # REPLACE: its bodies aren't merged
+
+    def apart_or_whole(self, ref):
+        """The parts that are exactly the bodies chosen."""
+        bodies = self.resolved(ref)
+        hit = self.targets(bodies)
+        if not hit:
+            raise Unsupported("its bodies aren't here")
+        if any(len(self.parts[p] & set(self.finals)) > 1 and not self.parts[p] & set(self.finals) <= bodies for p in hit):
+            raise Unsupported("it takes some of the bodies that are one part here")
+        return hit
+
+    def move(self, v, name):
+        if (v.get("mode") or {}).get("kind", "move") != "move" or not v["transformation"].get("resolved"):
+            raise Unsupported("this kind of move")
+        m = v["transformation"]["resolved"]
+        hit = self.apart_or_whole(v["bodies"])
+        if is_unit(m):
+            return
+        for p in hit:
+            self.put(p, f"# Fusion: {name}\nadd({p}.part.moved({location(m)}), mode=Mode.REPLACE)")
+
+    def copied(self, v, name):
+        """Bodies copied and pasted: a part of its own for each."""
+        hit = self.apart_or_whole(v["source"])
+        shapes, left = self.shapes(), set(self.born.get(self.now) or ())
+        for old in hit:
+            mine = left if len(hit) == 1 else {k for k in left if k in self.finals and abs(self.finals[k].volume - shapes[old].volume) < 1e-6 * shapes[old].volume}
+            mine = mine if len(hit) == 1 else set(sorted(mine)[:1])
+            left = left - mine
+            way = self.shift(next(iter({self.component.get(b) for b in self.parts[old]} - {None}), self.scope), bodies=mine)
+            self.put(self.add_part(mine), f"# Fusion: {name}\nadd({old}.part{f'.moved({at_code(way)})' if way else ''})")
+
+    def removed(self, v, name):
+        if v.get("retain", "delete_selected") != "delete_selected":
+            raise Unsupported("it keeps the bodies chosen and removes the others")
+        self.gone |= self.resolved(v["bodies"])
+        for p in self.apart_or_whole(v["bodies"]):
+            self.used.add(p)
+            self.parts.pop(p)
 
     def place_parts(self):
         """Parts of components made in this design go where the assembly has them; more copies become parts of their own."""
@@ -2141,6 +2296,12 @@ class Design:
             self.insert(v, f["name"])
         elif kind == "stored":
             self.stored(v, f["name"])
+        elif kind == "transform_bodies":
+            self.move(v, f["name"])
+        elif kind == "extract":
+            self.copied(v, f["name"])
+        elif kind == "delete_bodies":
+            self.removed(v, f["name"])
         elif kind == "native" and v.get("kind") in ("f3d:Position", "f3d:Snapshot"):
             return  # a captured position: the parts are placed where they ended up
         elif kind == "datum":
@@ -2152,8 +2313,28 @@ class Design:
         else:
             raise Unsupported(f"CAAD's importer doesn't know this kind of step yet ({kind})")
 
+    def off(self, i):
+        """Does Fusion not build this step (suppressed, or after the timeline marker)?"""
+        return i in self.rolled or bool((self.features[i].get("suppressed") or {}).get("value"))
+
+    def left_over(self):
+        """Finished bodies no part holds."""
+        return [k for k in self.finals if k not in self.gone and not any(k in held for held in self.parts.values())]
+
     def write(self, timeline):
         self.write_parameters()
+        self.order = [m["value"] for m in timeline if m.get("value") in self.features]
+        for i in self.order:  # what later steps use up, also when those can't be written
+            o = self.features[i]["definition"]["operation"]
+            if self.off(i):
+                continue
+            if o["kind"] == "delete_bodies" and o["value"].get("retain", "delete_selected") == "delete_selected":
+                self.gone |= self.quietly(o["value"]["bodies"])
+            elif o["kind"] == "combine" and o["value"].get("tools_after") == "consumed":
+                self.gone |= self.quietly(o["value"]["tools"])
+        for i in self.order:
+            if not self.off(i) and self.features[i]["definition"]["operation"]["kind"] in ("transform_bodies", "extract", "delete_bodies", "combine", "split", "extrude", "revolve", "hole"):
+                self.used_alone |= named_bodies(self.features[i]["definition"]["operation"])
         for member in timeline:
             f = self.features.get(member.get("value"))
             if f and f["definition"]["operation"]["kind"] == "hole":
@@ -2179,6 +2360,21 @@ class Design:
                 else:
                     yield f
             self.now = None
+            for p, held in list(self.parts.items()):  # used up by a step that didn't come across
+                if held and held <= self.gone:
+                    self.notes.append(f"{p}: a step that isn't here uses it up or removes it in Fusion, so it isn't in the result")
+                    self.used.add(p)
+                    self.parts.pop(p)
+                    self.stale = True
+            whole = {b for f in self.features.values() if f["definition"]["operation"]["kind"] == "stored" for b in f["definition"]["operation"]["value"].get("bodies") or []}
+            for k in self.left_over():
+                if k in self.hidden or k in whole:  # a base feature that couldn't be brought in: too big
+                    continue
+                try:
+                    self.attempt(lambda k=k: self.stored_part([k], "finished shape, without its steps"))
+                    self.shapes_only.append(k)
+                except Unsupported:
+                    pass
             try:
                 self.attempt(self.place_parts, later=True)
             except Unsupported as e:
@@ -2190,6 +2386,8 @@ class Design:
             self.now = f["id"]
             quick = f["definition"]["operation"]["kind"] in ("stored", "place", "datum", "native", "joint")
             try:
+                if f["id"] in self.rolled:
+                    raise Unsupported("it comes after the timeline marker in Fusion, so it isn't built")
                 if f["id"] in self.sketch_of:
                     if first is None and not self.parts:
                         first = self.add_part({next(iter(self.finals))} if self.finals else set())
@@ -2225,7 +2423,7 @@ class Design:
     def compare(self):
         """[(part, volume here, Fusion's volume, same)] for the finished bodies."""
         if not self.blocks:
-            return [(self.body_names.get(k) or "a body", 0.0, f.volume, False) for k, f in self.finals.items()]
+            return [(self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False) for k in self.left_over() if k not in self.hidden]
         self.run()
         shapes, out = self.shapes(), []
         for part, held in self.parts.items():
@@ -2241,8 +2439,7 @@ class Design:
                 a, b = shape.bounding_box(), f.bounding_box()
                 same = abs(shape.volume - f.volume) < MATCH * f.volume and all(abs(x - y) < 0.01 for x, y in zip((*a.min, *a.max), (*b.min, *b.max)))
                 out.append((part, shape.volume, f.volume, same and overlap(shape, f) > (1 - MATCH) * f.volume))
-        for k in set(self.finals) - {k for held in self.parts.values() for k in held}:
-            out.append((self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False))
+        out += [(self.body_names.get(k) or "a body", 0.0, self.finals[k].volume, False) for k in self.left_over() if k not in self.hidden]
         return out
 
 
@@ -2252,18 +2449,26 @@ def solids_of(r):
     return [q for x in r for q in solids_of(x)] if isinstance(r, (list, tuple)) else list(r.solids())
 
 
+def once(s, what, work):
+    """work(), kept on the shape. Moving a shape copies what is kept on it, so it only counts for this one, where it is now."""
+    here = id(s), tuple(s.position), tuple(s.orientation)
+    kept = getattr(s, what, None)
+    if not kept or kept[0] != here:
+        kept = here, work()
+        setattr(s, what, kept)
+    return kept[1]
+
+
 def box(s):
-    """(min, max) of a shape's bounding box, worked out once."""
-    if not hasattr(s, "_caad_box"):
+    """(min, max) of a shape's bounding box."""
+    def work():
         b = s.bounding_box()
-        s._caad_box = tuple(b.min), tuple(b.max)
-    return s._caad_box
+        return tuple(b.min), tuple(b.max)
+    return once(s, "_caad_box", work)
 
 
 def measures(s):
-    if not hasattr(s, "_caad_measures"):
-        s._caad_measures = s.volume, s.area, s.center()
-    return s._caad_measures
+    return once(s, "_caad_measures", lambda: (s.volume, s.area, s.center()))
 
 
 def overlap(a, b):
@@ -2333,7 +2538,10 @@ def placed_at(assembly, part):
 
 def location(m):
     """A decoded transform (rows of a 3 × 4 matrix) as a Location in code."""
-    p = matrix(m)
+    return at_code(matrix(m))
+
+
+def at_code(p):
     at, turn = tuple(p.position), tuple(p.orientation)
     return f"Location(({', '.join(num(q) for q in at)})" + (f", ({', '.join(num(q) for q in turn)})" if any(abs(q) > 1e-9 for q in turn) else "") + ")"
 
@@ -2448,6 +2656,12 @@ def report(designs):
         for name, state, notes in d.steps:
             if state != "ok" or notes:
                 lines.append(f"  {'MISSING ' if state == 'missing' else ''}{name}: {'; '.join(notes)}")
+        for k in d.shapes_only:
+            part = next((p for p, held in d.parts.items() if k in held), None)
+            lines.append(f"  {part}: only its finished shape came across, as a STEP file, not the steps that made it")
+        hidden = [k for k in d.left_over() if k in d.hidden]
+        if hidden:
+            lines.append(f"  Not brought in: {len(hidden)} hidden {'body' if len(hidden) == 1 else 'bodies'}, used up by a step or hidden by somebody. If needed: show in Fusion and export again")
         lines += [f"  Note: {n}" for n in dict.fromkeys(d.notes)]
         for part, here, there, same in d.result:
             lines.append(f"  {part}: {'same as Fusion' if same else 'DIFFERENT from Fusion'} ({here:.1f} mm³, Fusion {there:.1f})")
