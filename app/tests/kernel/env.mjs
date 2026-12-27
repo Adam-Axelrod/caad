@@ -2,6 +2,7 @@
 // package, the wheels in kernel-lock.json (public/kernel/, fetched when missing), the worker's placeholder
 // modules, PlaneGCS registered as `caad_gcs`, caad.py and caad_kernel.py: as src/kernel.worker.ts does.
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { loadPyodide } from "pyodide";
 import { fetchKernel } from "../../scripts/kernel-fetch.mjs";
 import { loadSolver } from "../../src/gcs-solve.ts";
@@ -18,7 +19,7 @@ export const py = await loadPyodide();
 const site = py.runPython("import site; site.getsitepackages()[0]");
 for (const w of lock.wheels) py.unpackArchive(new Uint8Array(readFileSync(new URL(`public/kernel/wheels/${w.file}`, APP))), "zip", { extractDir: site });
 py.runPython(STUBS);
-export const solver = await loadSolver();
+export const solver = await loadSolver(readFileSync(fileURLToPath(import.meta.resolve("@salusoft89/planegcs/dist/planegcs_dist/planegcs.wasm"))));
 py.registerJsModule("caad_gcs", solver);
 py.FS.writeFile(`${site}/caad.py`, read("app/public/caad.py"));
 py.runPython(read("app/public/caad_kernel.py"));

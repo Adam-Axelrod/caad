@@ -150,10 +150,33 @@ ring = Cylinder(20, 5, align=low) - Cylinder(5, 5, align=low)
 ring -= turn((Plane.XZ * Pos(19.5, 2.5) * Rectangle(1, 1)).rotate(A.Z, -60), A.Z, 120)
 for i in range(5):
     ring -= (Pos(12, 0, 0) * Cylinder(1, 5, align=low)).rotate(A.Z, 72 * i)
-foot = Pos(30, 50, 0) * Box(4, 4, 5, align=corner)
-from build123d import Compound
-export_step(Compound(children=[ring.solid(), (Pos(30, 0, 0) * Box(40, 30, 5, align=corner) + Pos(45, -10, 0) * Box(5, 20, 10, align=corner)).solid(), foot.solid(),
-                               (Pos(10, 0, 0) * foot).solid(), (Pos(20, 0, 0) * foot).solid(), foot.mirror(Plane.XZ).solid()]), path)
+from build123d import Compound, Solid
+export_step(Compound(children=[ring.solid(), (Pos(30, 0, 0) * Box(40, 30, 5, align=corner) + Pos(45, -10, 0) * Box(5, 20, 10, align=corner)).solid(), 
+                               *(Solid.make_box(4, 4, 5, Plane((x, y, 0))) for x, y in ((30, 50), (40, 50), (50, 50), (30, -54)))]), path)
 files3, designs3 = fi.convert(kernel, doc3, open(path, "rb").read(), "Hub")
 hub = {"src": files3["hub"], "steps": designs3[0].steps, "result": designs3[0].result}
-print(json.dumps({"hub": hub, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))
+
+# An arm with two wheels of one component made inside the design: one turns, one is fixed; and a thin-walled frame
+from build123d import Location
+moved = lambda x, y, z, turn=0: [[math.cos(turn), -math.sin(turn), 0, x], [math.sin(turn), math.cos(turn), 0, y], [0, 0, 1, z]]
+root = "f3d:model:product-definition#root"
+side = lambda o, z, *occ: {"inputs": [{"reference": {"value": named({"target": {"kind": "component"}, "context": {"kind": "occurrence", "value": [{"occurrence": {"kind": "occurrence", "value": q}} for q in occ]}})}}],
+                           "resolved": {"origin": o, "x_axis": at(1, 0, 0), "z_axis": z}}
+joint = lambda i, kind, x, occ: feature(i, "joint", {"kind": {"kind": "motion", "value": {"motion": {"kind": kind}, "offset": {"z": {"kind": "literal", "value": 0}}}},
+                                                     "connectors": [side(at(0, 0, 0), at(0, 0, -1), occ), side(at(x, 10, 10), at(0, 0, 1))]})
+f4 = [feature("Base1", "stored", {"bodies": ["arm"]}), feature("Base2", "stored", {"bodies": ["wheel"]}), joint("Turns", "revolute", 80, "o1"), joint("Stays", "rigid", 20, "o2"),
+      feature("S1", "sketch", {}), extrude("Frame1", area("s1", *sides("a")), at_origin, amount("n5"), new)]
+f4[-1]["definition"]["operation"]["value"]["output"]["body"] = {"kind": "thin", "thickness": {"kind": "one_side", "value": {"value": par("n2"), "side": {"kind": "inside"}}}}
+doc4 = {**doc, "geometry": {"bodies": [{"id": "arm", "kind": "solid", "name": "Arm"}, {"id": "frame", "kind": "solid", "name": "Frame"}, {"id": "wheel", "kind": "solid", "name": "Wheel"}]},
+    "model": {"occurrences": [{"id": "o1", "prototype": "p2", "transform": moved(80, 10, 10, math.radians(30))}, {"id": "o2", "prototype": "p2", "transform": moved(20, 10, 10)}],
+              "product_definitions": [{"id": root, "storage": {"kind": "file"}, "bodies": ["arm", "frame"], "occurrences": ["o1", "o2"]}, {"id": "p2", "name": "Wheel", "storage": {"kind": "embedded"}, "bodies": ["wheel"]}]},
+    "design": {"parameters": [count("n5", 5), count("n2", 2)], "sketches": [{"id": "s1", "owner": "S1", "plane": {"resolved": XY}}], "sketch_entities": quad("s1", "a", 0, 40, 30, 20),
+               "sketch_constraints": [], "features": f4, "containers": [{"kind": "ordered", "value": {"kind": "timeline", "members": [{"kind": "feature", "value": f["id"]} for f in f4]}}]}}
+arm = Box(100, 20, 10, align=corner)
+for x in (20, 80):
+    arm -= Pos(x, 10, 0) * Cylinder(3, 10, align=low)
+frame = Pos(0, 40, 0) * Box(30, 20, 5, align=corner) - Pos(2, 42, 0) * Box(26, 16, 5, align=corner)
+export_step(Compound(children=[arm.solid(), frame.solid(), (Cylinder(6, 4, align=low) - Pos(4, 0, 0) * Cylinder(1, 4, align=low)).solid()]), path)
+files4, designs4 = fi.convert(kernel, doc4, open(path, "rb").read(), "Assembly")
+cart = {"src": files4["assembly"], "steps": designs4[0].steps, "result": designs4[0].result, "imports": sorted(designs4[0].imports)}
+print(json.dumps({"hub": hub, "cart": cart, "box": hollow, "files": files, "steps": designs[0].steps, "result": designs[0].result, "report": fi.report(designs), "wider": wide}))

@@ -36,7 +36,12 @@ A STEP file from Fusion is only the finished shape. The timeline (sketches, dime
 | Fillet, chamfer | The same feature; its edges by the sketch curves that made them (`edges_of(plate, sk1, circle1)`), else by position |
 | Shell | `shell(<open faces>, thickness=…)`, inwards or outwards |
 | Hole | CAAD's hole at `points()` of its sketch; plain, counterbore, countersink, and pointed when blind (`drilled_hole`). Placed without a sketch: a sketch of its own with the positions as numbers |
-| Linked design | A design of its own, inserted; its revolute joint a `revolute()` mate, checked against Fusion's position |
+| Thin extrude | `extrude(wall(<regions>, thickness), …)` |
+| Extrude of a face, tapered, symmetric, or to a parallel face or plane | `extrude(<face>, …)`, `taper=`, `both=True`, and a fixed length (reported) |
+| Base feature: bodies without a timeline (a bought part) | A STEP file in `imports/` and one part that inserts it, up to 45 MB |
+| Component made inside the design | Its bodies are parts, put where the assembly has it. Used more than once: a part for each |
+| Linked design | A design of its own, inserted. From the `.f3z`, or from files given with it, found by Fusion's name |
+| Revolute, rigid and slider joint | `revolute()`, `fastened()`, `slider()` between a round edge or a flat or round face of each side (below) |
 
 A sketch constraint is kept only when the decoded drawing satisfies it and the solver finds no conflict. Dimensions go first, so when two say the same the size stays. A redundant one is left out.
 
@@ -52,9 +57,18 @@ The decoder gives where a sketch's plane and projected lines are, not what they 
 
 Two things that only happen to be in the same place can't be told apart, so check a design after a big change. Lines Fusion has fixed stay fixed, and what its sketches leave free doesn't move by itself.
 
+## Joints
+
+A mate in CAAD is between geometry of two parts; a Fusion joint is between two frames. The importer looks for an edge or face of each part on the joint's axis, nearest to its frames, and works out the angle and offset that leave both parts where Fusion has them. The rest of an inserted component is fastened to the part that is joined. All joints are written last, then the kernel's positions are compared with Fusion's: when they differ, no joint is kept. A part without a joint, or whose joint can't be written, is placed by number and doesn't follow. CAAD's mates are a tree, so a joint that closes a loop is left out.
+
+## What the decoder doesn't say
+
+- **Which body is which.** cadmpeg lists bodies product by product and writes them to the STEP file in another order. The importer follows the STEP file's own product structure, and stops when a name doesn't agree.
+- **Which area of a sketch an extrude used**, at times. Then the areas that fit the finished part are taken, and the report says so.
+
 ## Not yet
 
-- Steps: patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, loft, thread, taper, thin and surface extrudes, extrudes to or from a face, joints other than revolute. Each is reported as missing, and later steps that need it may be too.
+- Steps: moving, copying and removing bodies; offset faces; patterns along a path, of faces, or of fillets and other patterns; surfaces; sweep, pipe, loft, thread; extrudes from a face; derived designs; cylindrical, ball, planar and pin-slot joints, and joint limits. Each is reported as missing, and later steps that need it may be too.
 - Edges for fillets and chamfers that no sketch curve made (where two features meet), and projected edges no sketch draws, are found by position (the highest, the shortest), so a big change of size can pick others.
 - Holes: threads, slots, "to" a face, and the pointed bottom of a blind counterbore or countersink. Shells: walls both ways or of several thicknesses, open faces that aren't flat.
 - Splines and text in sketches; the distance between concentric arcs.

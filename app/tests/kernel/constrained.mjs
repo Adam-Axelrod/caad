@@ -266,6 +266,32 @@ c.angle(l1, l2, 90)`, { params: "width = 40" }), "part.py");
     check(/hdistance\(a, b, d\)[\s\S]*signed/.test(call("api_help", "Constrained.hdistance")), "api_help('Constrained.hdistance')");
   });
 
+  test("a sketch of hundreds of lines solves", () => {
+    const n = 160, rows = [];
+    for (let i = 0; i < n; i++) rows.push(`l${2 * i} = c.line((${i}, ${i}), (${i + 1}, ${i}))`, `l${2 * i + 1} = c.line((${i + 1}, ${i}), (${i + 1}, ${i + 1}))`);
+    rows.push(`e1 = c.line((${n}, ${n}), (0, ${n}))`, `e2 = c.line((0, ${n}), (0, 0))`, "c.coincident(l0.start, c.origin)");
+    for (let i = 1; i < 2 * n; i++) rows.push(`c.coincident(l${i}.start, l${i - 1}.end)`);
+    rows.push(`c.coincident(e1.start, l${2 * n - 1}.end)`, "c.coincident(e2.start, e1.end)", "c.coincident(e2.end, l0.start)", "c.horizontal(e1)", "c.vertical(e2)");
+    for (let i = 0; i < n; i++) rows.push(`c.horizontal(l${2 * i})`, `c.vertical(l${2 * i + 1})`, `c.length(l${2 * i}, 1)`, `c.length(l${2 * i + 1}, 2)`);
+    const r = call("run", `from build123d import *\nfrom caad import Constrained\n\nwith BuildPart() as p:\n    with BuildSketch(mode=Mode.PRIVATE) as sk1:\n        with Constrained() as c:\n${rows.map((x) => `            ${x}\n`).join("")}    extrude(sk1.sketch, amount=1)\n`, "part.py");
+    check(r.ok && near(r.summary.bbox[4] - r.summary.bbox[1], 2 * n), "twice as high as drawn", r.error?.message ?? r.summary?.bbox);
+  });
+
+  test("a region much thinner than it is wide", () => {
+    for (const t of [0.75, 0.05]) {
+      const r = call("run", `from build123d import *\nfrom caad import regions\n\nwith BuildPart() as p:\n    with BuildSketch(mode=Mode.PRIVATE) as sk1:\n        Rectangle(100, 60)\n        Rectangle(${100 - 2 * t}, ${60 - 2 * t}, mode=Mode.SUBTRACT)\n    extrude(regions(sk1, (${50 - t / 2}, 0)), amount=1)\n`, "part.py");
+      check(r.ok && near(r.summary.volume, 6000 - (100 - 2 * t) * (60 - 2 * t), 1e-3), `a frame ${t} mm wide`, r.error?.message ?? r.summary?.volume);
+    }
+  });
+
+  test("wall(): a sketch's outline as a thin wall", () => {
+    const vol = (args) => { const r = call("run", `from build123d import *\nfrom caad import wall\n\nwith BuildPart() as p:\n    with BuildSketch(mode=Mode.PRIVATE) as sk1:\n        Rectangle(20, 10)\n        Circle(2, mode=Mode.SUBTRACT)\n    extrude(wall(sk1.sketch, ${args}), amount=1)\n`, "part.py"); return r.ok ? r.summary.volume : r.error.message; };
+    check(near(vol("1"), 200 - 18 * 8 + Math.PI * 5, 1e-3), "inside: and around the hole", vol("1"));
+    check(near(vol('1, side="outside"'), 22 * 12 - 200 + Math.PI * 3, 1e-3), "outside", vol('1, side="outside"'));
+    check(near(vol("6"), 200 - Math.PI * 4, 1e-3), "thicker than the shape: all of it", vol("6"));
+    check(/more than 0/.test(vol("0")) && /side is/.test(vol('1, side="left"')), "what it can't be, with the reason", [vol("0"), vol('1, side="left"')]);
+  });
+
   test("outside CAAD: no solver, the stored geometry", () => {
     py.unregisterJsModule("caad_gcs");
     py.runPython("import sys; sys.modules.pop('caad_gcs', None)");

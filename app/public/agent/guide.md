@@ -309,6 +309,7 @@ with BuildPart() as cup:
 - `fillet(edges, radius)`, `chamfer(edges, length, length2=None)`. A too-large radius fails with "Failed creating a fillet" — use a smaller value; `part.part.max_fillet(edges)` gives the limit.
 - A face by the way it looks: `facing(box, Axis.Z).sort_by(Axis.Z)[0]` (`from caad import facing`) is the lowest face that looks up, the floor inside a hollow box; `-Axis.Z` for those that look down. Surer than counting levels (`group_by(Axis.Z)[1]`).
 - A shell: `shell(faces_to_open, thickness=t)` (`from caad import shell`; no faces: closed, `outside=True`: the wall around the part as it was). build123d's own `offset(amount=-t, openings=face_or_faces)` does the same for simple shapes, but leaves the part **unchanged without an error** when an open face runs smoothly into a rounded edge, and fails when a rounded edge's radius equals `t`.
+- A thin-walled extrude or revolve: `extrude(wall(sk1.sketch, 2), amount=20)` (`from caad import wall`) is the sketch's outline as a frame 2 mm thick, open at both ends; `side="outside"` or `"centre"` moves the wall.
 - `mirror(about=Plane.YZ)` mirrors everything in the builder; `split(bisect_by=Plane.XZ)` keeps one side.
 - Holes on a face or point (they cut downwards along the location's −Z): `Hole(radius, depth=None)`, `CounterBoreHole(radius, counter_bore_radius, counter_bore_depth)`, `CounterSinkHole(radius, counter_sink_radius)`, and with a drill's pointed bottom `drilled_hole(radius, depth, tip_angle=118)` (`from caad import drilled_hole`; `depth` is without the point).
 

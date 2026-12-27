@@ -800,7 +800,7 @@ def _ensure_caad_imports(src):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound.add(n.id)
     called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    for name in ("axis", "circular_pattern", "color", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell") + _MATES + ("place",):
+    for name in ("axis", "circular_pattern", "color", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell", "wall") + _MATES + ("place",):
         if name in called and name not in bound:
             src = _ensure_import(src, "caad", name)
     return src
@@ -878,7 +878,7 @@ def _evaluate(expr, env):
         import caad
         # caad's helpers, which writing the feature imports when it uses them (_ensure_caad_imports): a new
         # extrude of selected regions shows its value before the file imports regions()
-        env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell")}, **env}
+        env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell", "wall")}, **env}
         return {"value": _describe_value(eval(expr, env)), "error": None}
     except Exception as e:  # noqa: BLE001 - shown in the dialog
         return {"value": None, "error": f"{type(e).__name__}: {e}"}
@@ -975,7 +975,7 @@ def feature_grips(kind, exprs):
     import caad
     from build123d import Vector
     env = globals().get("_edit_env") or _env()
-    env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell")}, **env}
+    env = {**{k: getattr(caad, k) for k in ("axis", "circular_pattern", "drilled_hole", "edges_of", "facing", "flip", "linear_pattern", "onto", "plane_on", "points", "regions", "shell", "wall")}, **env}
     exprs = {k: v for k, v in dict(exprs).items() if isinstance(v, str) and v.strip()}
     val = lambda name: eval(exprs[name], dict(env))  # noqa: E731, S307 - the user's own code
     xyz = lambda v: [round(c, 6) for c in (v.X, v.Y, v.Z)]  # noqa: E731
@@ -3851,9 +3851,10 @@ def _error_line(exc, filename):
     return line
 
 
-def run(src, filename="part.py", upto=None, editing=None):
+def run(src, filename="part.py", upto=None, editing=None, view=True):
     """Run the part (up to feature `upto`), return timeline status, mesh and timing. `editing`: the feature being edited,
-    the parts are shown where they were when it was made (see _pose)."""
+    the parts are shown where they were when it was made (see _pose). view=False leaves out what is only for looking at
+    it (mesh, outlines, summary), for a program that builds many times over."""
     t0 = time.perf_counter()
     try:
         info = analyze(src, filename)
@@ -3907,7 +3908,7 @@ def run(src, filename="part.py", upto=None, editing=None):
     for f in feats:  # a mate's label with its value as run (a parameter shows its number)
         if f["kind"] == "mate" and f["status"] == "ok" and f["name"] and hasattr(ns.get(f["name"]), "kind"):
             f["label"] = _mate_label(f["name"], ns[f["name"]])
-    mesh = _tessellate_parts(parts) if parts else None
+    mesh = _tessellate_parts(parts) if parts and view else None
     if mesh:
         mesh["owners"] = [made.owner(name, f) for name, shape in parts for f in shape.faces()]
     t2 = time.perf_counter()
@@ -3916,7 +3917,7 @@ def run(src, filename="part.py", upto=None, editing=None):
     return {"ok": error is None, "timeline": info, "upto": last, "error": error, "mesh": mesh,
             "assembly": _assembly(ns, src, feats, parts, pose),
             "colors": _colors(src, ns),
-            "sketches": _sketch_outlines(ns, feats, last, src), "planes": _plane_outlines(ns, feats, last, shape),
+            "sketches": _sketch_outlines(ns, feats, last, src) if view else [], "planes": _plane_outlines(ns, feats, last, shape) if view else [],
             "summary": _summary(shape) if mesh else None, **_all_params(src, ns),
             "times": {"build": round(t1 - t0, 3), "mesh": round(t2 - t1, 3)}}
 
@@ -4959,7 +4960,7 @@ def api_help(name):
     import inspect
     import build123d
     name = name.strip().removeprefix("build123d.")
-    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "drilled_hole", "facing", "linear_pattern", "circular_pattern"):  # CAAD's own (build123d has Axis, not axis)
+    if name.split(".")[0] in ("Constrained", "caad", "points", "axis", "regions", "edges_of", "plane_on", "plane_through", "shell", "wall", "drilled_hole", "facing", "linear_pattern", "circular_pattern"):  # CAAD's own (build123d has Axis, not axis)
         return _caad_help(name)
     obj = build123d
     try:

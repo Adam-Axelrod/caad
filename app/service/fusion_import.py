@@ -5,21 +5,35 @@ and parameters, and the finished bodies. This module writes that timeline as a C
 as it goes: selectors come from the model as it is at that step, sketch constraints are kept only when the solver agrees
 with them, and the finished parts are compared with Fusion's own bodies. What doesn't come across is reported."""
 import ast
+import copy
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import unicodedata
 
 TOL = 1e-3  # mm: decoded geometry against the constraints
 MATCH = 1e-3  # a rebuilt body's volume against Fusion's, relative
+BIGGEST = 45e6  # bytes: GitHub refuses files over 100 MB, and warns from 50
+MOVING, STILL = 40, 12  # parts an inserted component may be for its joint to be written, when it moves and when it's rigid
+NEAREST = 80  # edges and faces tried for a joint, nearest first
 OPS = {"join": None, "cut": "Mode.SUBTRACT", "intersect": "Mode.INTERSECT"}
 
 
 class Unsupported(Exception):
     """A step (or part of one) this importer can't write; the message says why."""
+
+
+class Unclear(Unsupported):
+    """A profile that is some areas of a known sketch, but not which."""
+
+    def __init__(self, sketch):
+        super().__init__("its profile isn't a sketch region")
+        self.sketch = sketch
 
 
 # --- cadmpeg ---------------------------------------------------------------------------------------
@@ -76,7 +90,8 @@ def xyz(p):
 
 
 def py_name(text, taken, fallback="part"):
-    name = re.sub(r"\W+", "_", text or "").strip("_").lower() or fallback
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    name = re.sub(r"\W+", "_", plain).strip("_").lower() or fallback
     if name[0].isdigit() or name in RESERVED:
         name = f"{fallback}_{name}"
     base, n = name, 2
@@ -88,7 +103,118 @@ def py_name(text, taken, fallback="part"):
 
 RESERVED = {"c", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
             "if", "import", "in", "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "add", "extrude", "split",
-            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole", "facing"}
+            "mirror", "fillet", "chamfer", "revolve", "regions", "axis", "place", "revolute", "fastened", "slider", "wall", "color", "points", "flip", "insert", "scale", "offset", "shell", "drilled_hole", "facing"}
+
+
+def read_bodies(step, doc):
+    """{body id: solid} of the finished bodies, each where its own component has it. cadmpeg writes one STEP item per
+    body; reading one gives several solids when it has rooms inside, which are taken out of it here."""
+    from OCP.STEPCAFControl import STEPCAFControl_Reader
+    from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.collections import Sequence_TDF_Label
+    from OCP.TDF import TDF_Label
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+    from build123d import Shape
+    bodies = [b["id"] for b in doc["geometry"]["bodies"] if b["kind"] == "solid"]
+    text = step.decode("latin-1")
+    records = {i: (kind, args) for i, kind, args in re.findall(r"#(\d+)\s*=\s*([A-Z_0-9]+)\s*\((.*?)\)\s*;", text, re.S)}
+    refs = lambda i: re.findall(r"#(\d+)", records[i][1])  # noqa: E731
+    items = [i for i, (kind, _) in records.items() if kind in ("MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACETED_BREP")]
+    if len(items) != len(bodies):
+        raise SystemExit(f"cadmpeg wrote {len(items)} bodies of {len(bodies)}")
+    # A name of its own for each product, to find its shape by
+    text = re.sub(r"(#(\d+)\s*=\s*PRODUCT\s*\(\s*)'(?:[^']|'')*'\s*,\s*'(?:[^']|'')*'", r"\1'p\2','p\2'", text)
+    held = {}  # product -> its items
+
+    def product(i):
+        kind = records[i][0]
+        if kind == "PRODUCT":
+            return i
+        follow = {"PRODUCT_DEFINITION_SHAPE": -1, "PRODUCT_DEFINITION": 0}.get(kind, 0)
+        return product(refs(i)[follow]) if refs(i) else None
+    same = {}  # a representation -> the ones it is equated with
+    for i, (kind, args) in records.items():
+        if kind == "SHAPE_REPRESENTATION_RELATIONSHIP":
+            a, b = refs(i)[-2:]
+            same.setdefault(a, []).append(b)
+            same.setdefault(b, []).append(a)
+    for i, (kind, args) in records.items():
+        if kind != "SHAPE_DEFINITION_REPRESENTATION":
+            continue
+        shape, rep = refs(i)
+        if records[shape][0] != "PRODUCT_DEFINITION_SHAPE" or records[refs(shape)[-1]][0] != "PRODUCT_DEFINITION":
+            continue  # where an assembly has a component
+        mine = [x for r in [rep, *same.get(rep, [])] for x in refs(r) if x in items]
+        if mine:
+            held.setdefault(product(shape), []).extend(mine)
+    # cadmpeg lists the bodies product by product, and a product's as its representations have them, not as the file's lines go
+    order = [i for mine in sorted(held.values(), key=lambda m: min(map(int, m))) for i in mine]
+    if sorted(order) != sorted(items):
+        raise SystemExit("cadmpeg's STEP file has bodies that belong to no product")
+    body = dict(zip(order, bodies))
+    for i, b in body.items():
+        name = next(x for x in doc["geometry"]["bodies"] if x["id"] == b).get("name")
+        there = re.match(r"\s*'((?:[^']|'')*)'", records[i][1])
+        if name and there and there[1] and name.isascii() and there[1] != name.replace("'", "''"):
+            raise SystemExit("the bodies in cadmpeg's STEP file couldn't be told apart")
+    with tempfile.NamedTemporaryFile(suffix=".step") as f:
+        f.write(text.encode("latin-1"))
+        f.flush()
+        store = TDocStd_Document(TCollection_ExtendedString("XCAF"))
+        reader = STEPCAFControl_Reader()
+        reader.SetNameMode(True)
+        reader.ReadFile(f.name)
+        reader.Transfer(store)
+        tool, labels = XCAFDoc_DocumentTool.ShapeTool_s(store.Main()), Sequence_TDF_Label()
+        tool.GetShapes(labels)
+    out = {}
+
+    def named(label):
+        name = TDataStd_Name()
+        return TCollection_AsciiString(name.Get()).ToCString().removeprefix("p") if label.FindAttribute(TDataStd_Name.GetID_s(), name) else ""
+    for k in range(1, labels.Length() + 1):
+        label = labels.Value(k)
+        own = held.pop(named(label), None)
+        if not own:
+            continue
+        if XCAFDoc_ShapeTool.IsAssembly_s(label):  # bodies of its own beside its components: a shape without a product
+            parts, shapes = Sequence_TDF_Label(), []
+            XCAFDoc_ShapeTool.GetComponents_s(label, parts)
+            for j in range(1, parts.Length() + 1):
+                ref = TDF_Label()
+                XCAFDoc_ShapeTool.GetReferredShape_s(parts.Value(j), ref)
+                if named(ref) not in records:
+                    shapes.append(XCAFDoc_ShapeTool.GetShape_s(parts.Value(j)))
+        else:
+            shapes = [XCAFDoc_ShapeTool.GetShape_s(label)]
+        solids = [q for x in shapes for q in Shape.cast(x).solids()]
+        for n, i in enumerate(own):
+            spare = len(solids) - (len(own) - n)  # more solids than items: rooms inside one
+            take = 1
+            for more in range(spare, 0, -1) if records[i][0] == "BREP_WITH_VOIDS" else ():
+                biggest = max(solids[:1 + more], key=lambda q: q.bounding_box().diagonal)
+                if all(within(q, biggest) for q in solids[:1 + more]):
+                    take = 1 + more
+                    break
+            group, solids = solids[:take], solids[take:]
+            if group:
+                biggest = max(group, key=lambda q: q.bounding_box().diagonal)
+                cut = biggest.cut(*[q for q in group if q is not biggest]).solids() if take > 1 else group
+                if len(cut) == 1:
+                    out[body[i]] = cut[0]
+        if solids:
+            raise SystemExit(f"cadmpeg's STEP file has {len(solids)} solids that belong to no body")
+    if len(out) != len(bodies):
+        raise SystemExit(f"{len(bodies) - len(out)} of the {len(bodies)} bodies in cadmpeg's STEP file couldn't be read")
+    return {b: out[b] for b in bodies}
+
+
+def within(a, b):
+    """Is a's box inside b's?"""
+    p, q = a.bounding_box(), b.bounding_box()
+    return all(x >= y - 1e-6 for x, y in zip(p.min, q.min)) and all(x <= y + 1e-6 for x, y in zip(p.max, q.max))
 
 
 def picks(ref):
@@ -163,6 +289,18 @@ def births(doc, scope):
     return out
 
 
+UNIT = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+
+
+def product_of(a, b):
+    """Two transforms (rows of 3 × 4), b first."""
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) + (a[i][3] if j == 3 else 0.0) for j in range(4)] for i in range(3)]
+
+
+def is_unit(m):
+    return all(abs(x - y) < 1e-6 for r, q in zip(m, UNIT) for x, y in zip(r, q))
+
+
 # --- One design ----------------------------------------------------------------------------------------
 
 class Design:
@@ -173,6 +311,11 @@ class Design:
         d = doc["design"]
         self.params = {p["id"]: p for p in d["parameters"]}
         self.features = {f["id"]: f for f in d["features"]}
+        for f in self.features.values():  # a new component has none
+            v = f["definition"]["operation"].get("value") or {}
+            occ = next((o for o in doc["model"]["occurrences"] if isinstance(v, dict) and o["id"] == v.get("occurrence")), None)
+            made = next((p for p in doc["model"]["product_definitions"] if occ and p["id"] == occ["prototype"]), {})
+            f.setdefault("name", " ".join(["Component", made.get("source_name") or made.get("part_number") or ""]).strip() if occ else f["definition"]["operation"]["kind"])
         self.entities = {e["id"]: e for e in d["sketch_entities"]}
         self.sketches = {s["id"]: s for s in d["sketches"]}
         self.sketch_of = {s["owner"]: s for s in d["sketches"]}
@@ -195,14 +338,31 @@ class Design:
         self.made = {}  # feature id -> [(part, block, chunk)] it wrote
         self.born = births(doc, scope)  # feature id -> the bodies it made
         self.kinds = {k: self.features[f]["definition"]["operation"]["kind"] for f, ks in self.born.items() for k in ks if f in self.features}
-        self.placed = {}  # occurrence id -> (part, transform)
+        self.stale = False  # code was written that isn't built yet
+        self.placed = {}  # occurrence id -> [(part, transform)]
+        self.where = {}  # part -> its transform, for the parts that aren't where they were drawn
+        self.mated = []  # the pairs of parts its mates join
+        self.imports, self.base = {}, {}  # STEP files it needs; the project's other files so far
+        # Components made inside this design: where each is, seen from the design
+        products = {p["id"]: p for p in doc["model"]["product_definitions"]}
+        self.products = products
+        self.component = {b: i for i, p in products.items() for b in p.get("bodies") or []}
+        self.paths = {}  # component -> [(the occurrences down to it, its transform)]
+
+        def down(i, path, m):
+            self.paths.setdefault(i, []).append((path, m))
+            for o in products[i].get("occurrences") or [] if i in products and len(path) < 20 else []:
+                occ = self.occurrences.get(o)
+                if occ:
+                    down(occ["prototype"], (*path, o), product_of(m, occ["transform"]))
+        down(scope, (), UNIT)
 
     # Code so far
 
     def source(self, extra=None):
         imports = {"build123d": {"*"}}
         body = "\n".join(self.render(self.blocks, self.used))
-        used = {n for n in ("Constrained", "regions", "edges_of", "facing", "plane_through", "plane_on", "axis", "place", "revolute", "points", "shell", "drilled_hole", "linear_pattern", "circular_pattern") if re.search(rf"\b{n}\(", body)}
+        used = {n for n in ("Constrained", "regions", "edges_of", "facing", "plane_through", "plane_on", "axis", "place", "revolute", "fastened", "slider", "points", "shell", "wall", "drilled_hole", "linear_pattern", "circular_pattern") if re.search(rf"\b{n}\(", body)}
         head = ["from build123d import *"] + ([f"from caad import {', '.join(sorted(used))}"] if used else []) + self.head_imports()
         return "\n".join(head + ([""] + self.head if self.head else []) + [""] + [body]) + "\n"
 
@@ -231,25 +391,30 @@ class Design:
 
     def run(self):
         """Build what's written so far; the kernel's result."""
-        r = self.kernel.run(self.source(), f"designs/{self.name}.py")
+        r = self.kernel.run(self.source(), f"designs/{self.name}.py", view=False)
         if not r["ok"]:
             raise Unsupported(f"CAAD couldn't build it ({r['error']['message'][:200]})")
+        self.stale = False
         return r
 
     def shapes(self):
         return dict(self.kernel._current["parts"])
 
-    def attempt(self, what):
-        """Run `what`, and build; undo what it wrote when it fails."""
+    def attempt(self, what, later=False):
+        """Run `what`, and build; undo what it wrote when it fails. later=True: what it writes can't fail, so build with a later step."""
         blocks = [[p, list(c)] for p, c in self.blocks]
-        parts, sk, used = {k: set(v) for k, v in self.parts.items()}, dict(self.sk), set(self.used)
+        parts, sk, used, mated = {k: set(v) for k, v in self.parts.items()}, dict(self.sk), set(self.used), list(self.mated)
         self.made.pop(self.now, None)
         try:
+            if self.stale and not later:
+                self.run()
             what()
-            if self.blocks:
+            if later or self.blocks == blocks:
+                self.stale = self.stale or self.blocks != blocks
+            elif self.blocks:
                 self.run()
         except Exception:
-            self.blocks, self.parts, self.sk, self.used = blocks, parts, sk, used
+            self.blocks, self.parts, self.sk, self.used, self.mated = blocks, parts, sk, used, mated
             self.made.pop(self.now, None)
             if any(p for p, _ in blocks):
                 self.run()  # the model as it was, for the next step
@@ -472,7 +637,7 @@ class Design:
         """The straight and round edges of the parts so far, flat on the sketch: [(kind, key points, part, index)]."""
         from build123d import GeomType, Vector
         out = []
-        for i, (e, part, _) in enumerate(self.kernel._objs("edge")) if self.kernel._current and self.kernel._current["shape"] is not None else []:
+        for i, (e, part, _) in enumerate(self.kernel._objs("edge")) if (getattr(self.kernel, "_current", None) or {}).get("shape") is not None else []:
             at = lambda v: (lambda q: (q.X, q.Y))(plane.to_local_coords(Vector(v)))  # noqa: E731
             if e.geom_type == GeomType.LINE:
                 out.append(("line", [at(e.position_at(0)), at(e.position_at(1))], part, i))
@@ -665,6 +830,8 @@ class Design:
                 wanted += [(line, dim) for line, dim in self.relation(con["relation"], ref, at, fixed, body)]
             except Unsupported as e:
                 dropped.append(str(e))
+            except (KeyError, TypeError) as e:  # a form of it not met before costs the constraint, not the sketch
+                dropped.append(f"{con['relation']['kind']} (its {e} couldn't be read)")
         kept, more, moved, dof = self.settle(caad, plane, body, list(dict.fromkeys(wanted)))
         dropped += more
         lines = [f"with BuildSketch({code}, mode=Mode.PRIVATE) as {name}:", "    with Constrained() as c:"]
@@ -733,7 +900,10 @@ class Design:
             rows = rows[::-1]  # numbered clockwise: all the way round it's the same pattern
             if not whole or not right(rows):
                 raise Unsupported("a sketch pattern whose copies aren't where they'd be")
-        return {"id": record, "seeds": v["seeds"], "copies": rows, "center": c["id"], "at": o, "count": count, "step": step,
+        drawn = [k for k, i in enumerate(v["seeds"]) if self.geometry(self.entities[i])["kind"] != "point"]  # ends come with their curves
+        if not drawn:
+            raise Unsupported("a sketch pattern of points")
+        return {"id": record, "seeds": [v["seeds"][k] for k in drawn], "copies": [[row[k] for k in drawn] for row in rows], "center": c["id"], "at": o, "count": count, "step": step,
                 "angle": "" if whole else f", {angle}"}
 
     def relation(self, rel, ref, at, fixed, body):
@@ -862,7 +1032,12 @@ class Design:
             a, b = (a, b) if at[a[0]][i] <= at[b[0]][i] else (b, a)
             return [(f"c.{'hv'[i]}distance({a[0]}, {b[0]}, {code})", True)]
         if k == "angle":
-            a, b = item(v["a"]), item(v["b"])
+            got = v.get("between") or {}
+            if got and got.get("kind") != "between":
+                raise Unsupported(f"an angle given by {got.get('kind')}")
+            a, b = (item(q) for q in (got["value"] if got else (v["a"], v["b"])))
+            if a[1] != "line" or b[1] != "line":
+                raise Unsupported(f"an angle between a {a[1]} and a {b[1]}")
             return [(f"c.angle({a[0]}, {b[0]}, {self.amount(v['value'])[0]})", True)]
         if k == "offset":
             out = []
@@ -967,6 +1142,15 @@ class Design:
         """(sketch record, code) of the sketch regions a feature uses."""
         import caad
         got = picks(ref)
+        if got and all(p["target"]["kind"] == "native" and (p.get("witness") or {}).get("surface") for p in got):
+            return self.face_profile(got)
+        if len(got) == 1 and got[0]["target"]["kind"] == "native":  # a profile cadmpeg couldn't tell: plain when its sketch has only one area
+            within = (got[0]["target"].get("value") or {}).get("within") or {}
+            sk = self.sk.get(within.get("value")) if within.get("kind") == "sketch" else None
+            if sk and len(caad._sketch_areas(self.kernel._current["ns"][sk["name"]])) == 1:
+                return sk, f"{sk['name']}.sketch"
+            if sk:
+                raise Unclear(sk)
         if any(p["target"]["kind"] != "sketch_region" for p in got):
             raise Unsupported("its profile isn't a sketch region")
         ids = {p["target"]["value"]["sketch"] for p in got}
@@ -978,10 +1162,10 @@ class Design:
         areas = caad._sketch_areas(cur["ns"][sk["name"]])
         if "codes" not in sk:
             sk["codes"] = self.kernel._region_codes(cur["src"], None, cur["ns"], cur["ns"][sk["name"]], areas, sk["name"])
-        chosen, total = [], 0
-        for a, code in zip(areas, sk["codes"]):
-            p = caad._region_point(a)
-            if any(caad._inside(caad._rings(f), *p) for f in faces):
+            sk["within"] = [caad._region_point(a) for a in areas]
+        chosen, total, rings = [], 0, [caad._rings(f) for f in faces]
+        for a, code, p in zip(areas, sk["codes"], sk["within"]):
+            if any(caad._inside(r, *p) for r in rings):
                 chosen.append(code)
                 total += a.area
         want = sum(f.area for f in faces)
@@ -990,6 +1174,18 @@ class Design:
         if len(chosen) == len(areas) == 1:
             return sk, f"{sk['name']}.sketch"
         return sk, f"regions({sk['name']}, {', '.join(chosen)})"
+
+    def face_profile(self, got):
+        """The same for faces of the model: no sketch, but a plane with the way the faces look."""
+        from build123d import Plane, Vector
+        every = self.kernel._objs("face")
+        ix = sorted({self.flat_face(p) for p in got})
+        out = [every[i][0].normal_at() for i in ix]
+        if any(n.dot(out[0]) < 1 - 1e-6 for n in out):
+            raise Unsupported("its faces look different ways")
+        turned_ = out[0].dot(Vector(*xyz(got[0]["witness"]["surface"]["normal"]))) < 0
+        code = self.kernel.select("face", ix)["selectors"][0]["expr"]
+        return {"name": None, "plane": Plane(every[ix[0]][0].center(), z_dir=out[0]), "turned": turned_}, code
 
     def keys(self, shape, floor=0.02):
         """The final bodies this solid (still) holds, by overlap."""
@@ -1057,21 +1253,105 @@ class Design:
         for p in hit:
             self.put(p, f"{tag}{code}{', mode=' + OPS[op] if OPS[op] else ''})")
 
-    def extrude(self, v, name):
+    @staticmethod
+    def stop(end, plane):
+        """How far along the plane's normal a side goes that ends at a flat face or plane square to it; None when it ends another way."""
+        from build123d import Vector
+        if end["kind"] == "to_plane":
+            at = end["value"].get("resolved")
+        elif end["kind"] == "to_geometry":
+            got = picks(end["value"]["target"])
+            at = (got[0].get("witness") or {}).get("surface") if len(got) == 1 else None
+            at = at if at and at["kind"] == "plane" else None
+        else:
+            return None
+        if not at:
+            raise Unsupported("what it ends at couldn't be read")
+        if abs(abs(Vector(*xyz(at["normal"])).dot(plane.z_dir)) - 1) > 1e-6:
+            raise Unsupported("it ends at a face that isn't parallel to its sketch")
+        return (Vector(*xyz(at["origin"])) - plane.origin).dot(plane.z_dir)
+
+    def guessed(self, v, name, sk):
+        """An extrude whose sketch areas cadmpeg couldn't read: those that fit the finished bodies, or Unsupported."""
+        import caad
+        b = v["output"]["boolean"]
+        op = (b.get("op") or b)["kind"]
+        targets = b.get("targets") or {}
+        if op not in ("cut", "join", "new_body"):
+            raise Unsupported("its profile couldn't be read")
+        cur = self.kernel._current
+        areas = caad._sketch_areas(cur["ns"][sk["name"]])
+        if len(areas) > 60:
+            raise Unsupported("its profile couldn't be read")
+        codes = self.kernel._region_codes(cur["src"], None, cur["ns"], cur["ns"][sk["name"]], areas, sk["name"])
+        now = self.shapes()
+        hit = [] if op == "new_body" else self.targets(self.resolved(targets)) if targets.get("kind") == "selected" else list(self.parts)
+        here = [now[p] for p in hit if p in now]
+        wanted = self.born.get(self.now) or set() if op == "new_body" else {k for p in hit for k in self.parts[p]}
+        there = [self.finals[k] for k in wanted if k in self.finals]
+        if not there:
+            raise Unsupported("its profile couldn't be read, and the finished bodies don't tell")
+        chosen = []
+        for code in codes:
+            tool = self.extrude(v, name, (sk, f"regions({sk['name']}, {code})"), True)
+            left = sum(overlap(tool, f) for f in there) / tool.volume
+            is_ = sum(overlap(tool, h) for h in here) / tool.volume
+            if op == "cut" and is_ > 0.02 and left < 0.02 or op != "cut" and left > 0.5 and is_ < 0.5:
+                chosen.append(code)
+        if not chosen:
+            raise Unsupported("its profile couldn't be read, and no area of its sketch fits the finished bodies")
+        profile = f"{sk['name']}.sketch" if len(chosen) == len(areas) == 1 else f"regions({sk['name']}, {', '.join(chosen)})"
+        return [*self.extrude(v, name, (sk, profile)), "which areas of its sketch it uses couldn't be read: worked out from the finished part"]
+
+    def extrude(self, v, name, profile=None, dry=False):
+        """`profile`: what profile() gives, when it's known already. dry=True: only the solid it makes."""
         from build123d import Location, Solid
-        sk, profile = self.profile(v["profile"])
+        try:
+            sk, profile = profile or self.profile(v["profile"])
+        except Unclear as e:
+            return self.guessed(v, name, e.sketch)
         if (v.get("direction") or {}).get("kind") != "profile_normal":
             raise Unsupported("it isn't along its sketch's normal")
         if v["origin"]["kind"] not in ("profile_plane", "offset"):
             raise Unsupported(f"it starts at {v['origin']['kind']}")
-        if v.get("draft") or v.get("taper"):
-            raise Unsupported("it has a taper")
-        if (v["output"].get("body") or {}).get("kind", "solid") != "solid" or v.get("thin"):
+        draft, taper = v.get("draft") or {}, ""
+        if draft:
+            if draft.get("neutral") != "origin" or not draft.get("end") or draft.get("start"):
+                raise Unsupported("it has a taper on two sides")
+            taper = f", taper={self.amount(draft['end'])[0]}"
+        body = v["output"].get("body") or {"kind": "solid"}
+        if body["kind"] == "thin" and sk["name"] and not body.get("ends"):
+            t = body["thickness"]
+            if t["kind"] != "one_side" or t["value"]["side"]["kind"] not in ("inside", "outside"):
+                raise Unsupported("it makes a thin wall on both sides of its outline")
+            side = t["value"]["side"]["kind"]
+            profile = f"wall({profile}, {self.amount(t['value']['value'])[0]}{'' if side == 'inside' else ', side=' + json.dumps(side)})"
+        elif body["kind"] != "solid":
             raise Unsupported("it makes a thin wall or a surface")
-        sign = -1 if (v["direction"].get("reversed") or {}).get("value") else 1
+        sign = -1 if bool((v["direction"].get("reversed") or {}).get("value")) != bool(sk.get("turned")) else 1
         span = v["span"]
-        if span["kind"] == "symmetric" or span["kind"] != "between":
+        if span["kind"] == "symmetric" and span.get("measure") in ("per_side", "whole", "total") and span["amount"]["kind"] in ("parameter", "negated", "literal"):
+            code, side = self.amount(span["amount"])
+            if side < 0:
+                code, side = self.amount(span["amount"], -1)
+            if span["measure"] != "per_side":
+                code, side = num(side / 2) if re.fullmatch(r"-?[\d.]+", code) else f"({code}) / 2", side / 2
+            if v["origin"]["kind"] != "profile_plane" or draft or sk["name"] is None:
+                raise Unsupported("it's symmetric about a place of its own")
+            import caad
+            flat, z = eval(profile, {**self.kernel._env(), "wall": caad.wall, "regions": caad.regions}).faces(), sk["plane"].z_dir
+            solids = [Solid.extrude(f.moved(Location(z * -side)), z * 2 * side) for f in flat]
+            tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
+            if dry:
+                return tool
+            self.boolean(v["output"], f"extrude({profile}, amount={code}, both=True", tool, name)
+            return []
+        if span["kind"] != "between":
             raise Unsupported(f"its extent is {span['kind']}")
+        notes, stop = [], self.stop(span["end"], sk["plane"])
+        if stop is not None:
+            notes.append(f"it ends at a face or plane in Fusion; here {num(abs(stop))} mm long")
+            span, sign = {**span, "end": {"kind": "amount", "value": {"kind": "literal", "value": stop}}}, 1
         through = span["end"]["kind"] == "through_all" and span["start"]["kind"] == "at_origin"
         if span["end"]["kind"] != "amount" and not through:
             raise Unsupported(f"it ends at {span['end']['kind']}")
@@ -1082,21 +1362,33 @@ class Design:
             start, a = self.amount(span["start"]["value"], -sign)
         elif span["start"]["kind"] != "at_origin":
             raise Unsupported(f"it starts at {span['start']['kind']}")
-        if v["origin"]["kind"] == "offset":
-            raise Unsupported("it starts at an offset")
+        if through and sk["name"] is None:
+            raise Unsupported("it goes from a face through everything")
         import caad
-        sketch = eval(profile, {**self.kernel._env(), "regions": caad.regions})
+        sketch = eval(profile, {**self.kernel._env(), "wall": caad.wall, "regions": caad.regions})
+        flat = sketch if isinstance(sketch, list) else [sketch] if sk["name"] is None else sketch.faces()
         z = sk["plane"].z_dir
+        length = b - a
+        if through or abs(a) < 1e-9:
+            amount = end
+        else:
+            amount = num(b - a) if re.fullmatch(r"-?[\d.]+", end) and re.fullmatch(r"-?[\d.]+", start) else f"{end} - ({start})"
+        if v["origin"]["kind"] == "offset":  # both ends move along
+            o, off = self.amount(v["origin"]["value"], sign)  # measured the way it goes
+            start, a = (o, off) if abs(a) < 1e-9 else (num(a + off) if re.fullmatch(r"-?[\d.]+", o) and re.fullmatch(r"-?[\d.]+", start) else f"{o} + ({start})", a + off)
         if abs(a) > 1e-9:
             shift = [num(q) if abs(q) not in (0, 1) else "0" if q == 0 else start if q > 0 else (start[1:] if start.startswith("-") else f"-{start}" if start.replace(".", "").isalnum() else f"-({start})")
                      for q in (z.X, z.Y, z.Z)] if all(abs(abs(q) - round(abs(q))) < 1e-9 for q in z) else [num(q * a) for q in z]
-            profile = f"{profile}.moved(Location(({', '.join(shift)})))"
-            sketch = sketch.moved(Location(z * a))
-            end = num(b - a) if re.fullmatch(r"-?[\d.]+", end) and re.fullmatch(r"-?[\d.]+", start) else f"{end} - ({start})"
-        solids = [Solid.extrude(f, z * (b - a)) for f in sketch.faces()]
+            by = f".moved(Location(({', '.join(shift)})))"
+            profile = f"[f{by} for f in {profile}]" if isinstance(sketch, list) else profile + by
+            flat = [f.moved(Location(z * a)) for f in flat]
+        solids = [Solid.extrude(f, z * length) for f in flat]
         tool = solids[0] if len(solids) == 1 else solids[0].fuse(*solids[1:])
+        if dry:
+            return tool
         far = f"until=Until.LAST, dir={'-' if sign < 0 else ''}{sk['name']}.sketch.faces()[0].normal_at()"
-        self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={end}'}", tool, name)
+        self.boolean(v["output"], f"extrude({profile}, {far if through else f'amount={amount}'}{taper}", tool, name)
+        return notes
 
     def axis(self, v, sk):
         """(code, build123d axis) of what a revolve or pattern turns about; the code's direction may be the opposite one."""
@@ -1156,7 +1448,7 @@ class Design:
         if b < 0:  # turned the other way: the same solid from its other end
             start, a = (arc if start == "0" else num(a + b) if re.fullmatch(r"-?[\d.]+", start + arc) else f"{start} + {arc}" if not arc.startswith("-") else f"{start} - {self.minus(arc)}"), a + b
             arc, b = self.minus(arc), -b
-        sketch = eval(profile, {**self.kernel._env(), "regions": caad.regions})
+        sketch = eval(profile, {**self.kernel._env(), "wall": caad.wall, "regions": caad.regions})
         if abs(a) > 1e-9:
             sketch = sketch.rotate(ax, a)
             profile = f"{profile}.rotate({about}, {start})"
@@ -1183,8 +1475,21 @@ class Design:
                 self.parts.pop(t)
         self.parts[target[0]] |= self.born.get(self.now) or set()  # what a cut splits off is still this part
 
-    def shell(self, v, name):
+    def flat_face(self, p, what="faces"):
+        """The number of the flat face a pick is, on the model as it is now."""
         from build123d import GeomType, Vector, Vertex
+        s = (p.get("witness") or {}).get("surface")
+        if not s or s["kind"] != "plane":
+            raise Unsupported(f"one of its {what} isn't flat")
+        o, n = Vector(*xyz(s["origin"])), Vector(*xyz(s["normal"]))
+        every = self.kernel._objs("face")
+        level = [i for i, (f, _, _) in enumerate(every) if f.geom_type == GeomType.PLANE and abs(f.normal_at().dot(n)) > 1 - 1e-6 and abs((f.center() - o).dot(n)) < TOL]
+        near = [i for i in level if every[i][0].distance_to(Vertex(*o)) < TOL] or level  # the surface's own origin may be off the face
+        if len(near) != 1:
+            raise Unsupported(f"{len(near) or 'none'} of the faces here match one of its {what}")
+        return near[0]
+
+    def shell(self, v, name):
         thickness = v["thickness"]
         if thickness["kind"] != "one_side":
             raise Unsupported("its wall goes both ways")
@@ -1194,15 +1499,8 @@ class Design:
         chosen = (removed.get("value") or {}).get("resolved") if removed.get("kind") == "rule" else None
         found, every = {}, self.kernel._objs("face")
         for p in chosen or (picks(v["removed"]) if removed else []):
-            s = (p.get("witness") or {}).get("surface")
-            if not s or s["kind"] != "plane":
-                raise Unsupported("one of its open faces isn't flat")
-            o, n = Vector(*xyz(s["origin"])), Vector(*xyz(s["normal"]))
-            level = [i for i, (f, _, _) in enumerate(every) if f.geom_type == GeomType.PLANE and abs(f.normal_at().dot(n)) > 1 - 1e-6 and abs((f.center() - o).dot(n)) < TOL]
-            near = [i for i in level if every[i][0].distance_to(Vertex(*o)) < TOL] or level  # the surface's own origin may be off the face
-            if len(near) != 1:
-                raise Unsupported(f"{len(near) or 'none'} of the faces here match one of its open faces")
-            found.setdefault(every[near[0]][1], []).append(near[0])
+            i = self.flat_face(p, "open faces")
+            found.setdefault(every[i][1], []).append(i)
         if not found:
             found = {p: [] for p in self.targets(self.resolved(v.get("bodies") or {}))}
         if not found:
@@ -1313,7 +1611,7 @@ class Design:
     def edge_picks(self, sets):
         """[(part, [edge index], size)] of a fillet's or chamfer's edge sets, found on the model as it is now."""
         from build123d import Vertex
-        every = self.kernel._objs("edge")
+        every, every_face = self.kernel._objs("edge"), self.kernel._objs("face")
         out = []
         for s in sets:
             found = {}
@@ -1321,6 +1619,11 @@ class Design:
                 w = p.get("witness")
                 if not w:
                     raise Unsupported("one of its edges couldn't be read")
+                if "point" not in w:  # a face: all the edges around it
+                    i = self.flat_face(p)
+                    around = every_face[i][0].edges()
+                    found.setdefault(every_face[i][1], []).extend(k for k, (e, part, _) in enumerate(every) if part == every_face[i][1] and any(e.is_same(x) for x in around))
+                    continue
                 q = Vertex(*xyz(w["point"]))
                 near = [(e.distance_to(q), i, part) for i, (e, part, _) in enumerate(every)]
                 best = [n for n in near if n[0] < TOL]
@@ -1612,58 +1915,206 @@ class Design:
     def insert(self, v, name):
         occ = self.occurrences[v["occurrence"]]
         child = self.components.get(occ["prototype"])
+        if child is None and (self.products.get(occ["prototype"]) or {}).get("storage", {}).get("kind") == "embedded":
+            return  # a component made here: its bodies come with their own steps, and place_parts() puts them there
         if not child or not child.parts:
-            raise Unsupported("the inserted component wasn't imported")
+            raise Unsupported("the design it links to isn't in the file" if child is None else "the inserted component wasn't imported")
         self.imported = getattr(self, "imported", set())
-        for part in child.parts:
+        at = next((m for path, m in self.paths.get(occ["prototype"], []) if path and path[-1] == v["occurrence"]), occ["transform"])
+        for part in [p for p in child.parts if p not in child.used]:
             local = py_name(f"{part}_1", self.taken)
             self.imported.add((child.name, part))
             self.taken.add(part)
             self.put(local, f"# Fusion: {name}\ninsert({part}.part)")
-            self.put(None, f"place({local}, {location(occ['transform'])})")
+            to = product_of(at, child.where.get(part, UNIT))
+            self.put(None, f"place({local}, {location(to)})")
             self.parts[local] = set()
-            self.placed[v["occurrence"]] = (local, occ["transform"])
+            self.where[local] = to
+            self.placed.setdefault(v["occurrence"], []).append((local, to))
+
+    def stored(self, v, name):
+        """Bodies the file has without a timeline (a base feature: a part from elsewhere): a STEP file, as one part."""
+        from build123d import Compound, export_step
+        mine = [b for b in v.get("bodies") or [] if b in self.finals]
+        if not mine:
+            raise Unsupported("its bodies aren't in the finished design")
+        product = self.products.get(self.component.get(mine[0])) or {}
+        part = py_name((self.body_names.get(mine[0]) if len(mine) == 1 else None) or product.get("source_name") or product.get("label") or product.get("part_number")
+                       or (self.name if len(mine) == len(self.finals) else None) or name, self.taken, "body")
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "part.step")
+            export_step(self.finals[mine[0]] if len(mine) == 1 else Compound(children=[copy.copy(self.finals[b]) for b in mine]), path)
+            with open(path, "rb") as f:
+                data = f.read()
+        if len(data) > BIGGEST:
+            raise Unsupported(f"it is a STEP file of {len(data) / 1e6:.0f} MB, more than the {BIGGEST / 1e6:.0f} MB a project takes")
+        file = f"imports/{self.name}_{part}.step" if part != self.name else f"imports/{part}.step"
+        self.imports[file] = data
+        self.kernel.set_project(self.base | self.imports)
+        self.parts[part] = set(mine)
+        self.put(part, f"# Fusion: {name}\ninsert(import_step({json.dumps(file)}){', mode=Mode.REPLACE' if len(mine) > 1 else ''})")  # REPLACE: its bodies aren't merged
+
+    def place_parts(self):
+        """Parts of components made in this design go where the assembly has them; more copies become parts of their own."""
+        for part, held in list(self.parts.items()):
+            of = {self.component.get(b) for b in held} - {None, self.scope}
+            if len(of) != 1 or part in self.used or part in self.where:
+                continue
+            for n, (path, m) in enumerate(self.paths.get(next(iter(of)), [])):
+                local = part
+                if n:
+                    local = py_name(f"{part}_{n + 1}", self.taken)
+                    self.put(local, f"insert({part}.part)")
+                    self.parts[local] = set()
+                if not is_unit(m):
+                    self.put(None, f"place({local}, {location(m)})")
+                    self.where[local] = m
+                for k in range(len(path)):
+                    self.placed.setdefault(path[k], []).append((local, m))
+
+    def frames_of(self, connector):
+        """One side of a joint: (its occurrence here or None for this design, the places its frame may have in the design)."""
+        from build123d import Plane
+        r = connector.get("resolved")
+        if not r:
+            raise Unsupported("one of its sides couldn't be read; the part is placed where Fusion has it")
+        frame = Plane(origin=xyz(r["origin"]), x_dir=xyz(r["x_axis"]), z_dir=xyz(r["z_axis"])).location
+        seen = [str(o["occurrence"].get("value")) for i in connector["inputs"] for p in picks(i["reference"]["value"])
+                for o in (p.get("context") or {}).get("value") or [] if o["occurrence"].get("kind") == "occurrence"]
+        if not seen:
+            return None, [frame]
+        held = next((o for o in reversed(seen) if o in self.placed), None)
+        if held is None:
+            raise Unsupported("a component it joins has no parts here")
+        # The frame is in the coordinates of the component picked, which can be one inside the inserted design
+        ways = [m for at in self.paths.values() for path, m in at if path and path[-1] == held]
+        child = self.components.get(self.occurrences[held]["prototype"])
+        inside = [m for at in child.paths.values() for _, m in at] if child else []
+        return held, [matrix(m) * frame for m in ways] + [matrix(product_of(w, m)) * frame for w in ways for m in inside]
 
     def joint(self, v, name):
-        """A revolute joint between an inserted component and this design: a mate, checked against where Fusion has it."""
-        from build123d import GeomType, Plane
-        motion = v["kind"]["value"].get("motion") or {} if v["kind"]["kind"] == "motion" else {}
-        if motion.get("kind") != "revolute":
-            raise Unsupported(f"a {motion.get('kind', 'rigid')} joint; the part is placed where Fusion has it")
-        ends = []
-        for c in v["connectors"]:
-            seen = [o["occurrence"]["value"] for i in c["inputs"] for p in picks(i["reference"]["value"])
-                    for o in (p.get("context") or {}).get("value") or []]
-            r = c.get("resolved")
-            if not r or len(seen) > 1 or seen and seen[0] not in self.placed:
-                raise Unsupported("one of its sides couldn't be read; the part is placed where Fusion has it")
-            ends.append((seen[0] if seen else None, Plane(origin=xyz(r["origin"]), z_dir=xyz(r["z_axis"]))))
-        if [e[0] is None for e in ends].count(True) != 1:
-            raise Unsupported("it doesn't join an inserted part to this design; the part is placed where Fusion has it")
-        ends.sort(key=lambda e: e[0] is not None)
-        (_, here), (occurrence, there) = ends
-        local, want = self.placed[occurrence]
+        """A joint: a mate between a round edge or flat face of each side that gives exactly the position Fusion has.
+        The mate's values are worked out here; write() checks where the kernel then puts every part."""
+        kind = (v["kind"]["value"].get("motion") or {}).get("kind", "rigid") if v["kind"]["kind"] == "motion" else "rigid"
+        mate = {"revolute": "revolute", "rigid": "fastened", "slider": "slider"}.get(kind)
+        there = "; the parts are placed where Fusion has them"
+        if mate is None:
+            raise Unsupported(f"CAAD has no {kind} joint{there}")
+        if len(v["connectors"]) != 2:
+            raise Unsupported(f"one of its sides couldn't be read{there}")
+        (oa, fa), (ob, fb) = (self.frames_of(c) for c in reversed(v["connectors"]))  # Fusion moves the first to the second
+        if oa == ob:
+            raise Unsupported("both its sides are in one component")
+        axis = next((a for a in fa for b in fb if on_line(a, b)), None)
+        if axis is None:
+            raise Unsupported(f"its sides don't line up where Fusion has the parts{there}")
+        everywhere = {p for held in self.placed.values() for p, _ in held}
+        sides = [[p for p, _ in self.placed[o]] if o else [p for p in self.parts if p not in self.used and p not in everywhere] for o in (oa, ob)]
+        most = MOVING if kind != "rigid" else STILL
+        if any(len(s) > most for s, o in zip(sides, (oa, ob)) if o):
+            raise Unsupported(f"what it joins is more than {most} parts here{there}")
+        if self.stale:
+            self.run()
+        if any(self.group(p) & {*sides[1]} for p in sides[0]):
+            raise Unsupported(f"it closes a loop of joints, which CAAD can't have yet{there}")
+        got = self.mating(mate, sides, axis)
+        if got is None:
+            raise Unsupported(f"no round edge or flat face of each side gives the same position{there}")
+        a, b, code = got
+        for p, side, o in ((a, sides[0], oa), (b, sides[1], ob)):  # the rest of an inserted component moves with the part joined
+            for q in side if o else []:
+                if q in self.group(p):
+                    continue
+                rest = self.mating("fastened", ([p], [q]), None)
+                if rest is None:
+                    raise Unsupported(f"its component is several parts here that can't be joined to each other{there}")
+                self.link(p, q, py_name(f"{q}_fixed", self.taken, "mate"), rest[2])
+        self.link(a, b, py_name(name, self.taken, "joint"), code, name)
 
-        def edges(frame, mine):
-            for i, (e, part, _) in enumerate(self.kernel._objs("edge")):
-                if mine(part) and e.geom_type == GeomType.CIRCLE and e.is_closed and (e.arc_center - frame.origin).length < TOL \
-                        and abs(abs(e.normal().dot(frame.z_dir)) - 1) < 1e-6:
-                    yield self.kernel.select("edge", [i], one=True)["selectors"][0]["expr"]
-        row = next(b for b in self.blocks if b[0] is None and b[1][0].startswith(f"place({local}, "))
-        self.blocks.remove(row)
-        mate = py_name(name, self.taken, "joint")
-        off = abs(v["kind"]["value"]["offset"]["z"].get("value", 0))
-        for a in edges(here, lambda p: p not in {x[0] for x in self.placed.values()}):
-            for b in edges(there, lambda p: p == local):
-                for o in dict.fromkeys((off, -off)):
-                    for flip in ("", ", flip=True"):
-                        self.blocks.append([None, [f"# Fusion: {name}\n{mate} = revolute({a}, {b}{f', offset={num(o)}' if o else ''}{flip})"]])
-                        at = self.run()["assembly"]
-                        got = placed_at(at, local)
-                        if got and all(abs(x - y) < 1e-3 for p, q in zip(got, want) for x, y in zip(p, q)):
-                            return
-                        self.blocks.pop()
-        raise Unsupported("no round edges here give the same position; the part is placed where Fusion has it")
+    def group(self, part):
+        seen, todo = {part}, [part]
+        while todo:
+            p = todo.pop()
+            for m in self.mated:
+                if p in m:
+                    todo += [q for q in m if q not in seen]
+                    seen |= m
+        return seen
+
+    def link(self, a, b, mate, code, fusion=None):
+        """Write a mate. Its parts now follow one place() row, or the design's first part, which is fixed."""
+        row = lambda p: next((x for x in self.blocks if x[0] is None and x[1][0].startswith(f"place({p}, ")), None)  # noqa: E731
+        order = [*self.source_order()]
+        roots = []
+        for g in (self.group(a), self.group(b)):
+            rows = [r for r in map(row, sorted(g, key=order.index)) if r]
+            roots.append((order[0] in g, rows))
+        keep = 1 if roots[1][0] or not roots[0][0] and not roots[0][1] and roots[1][1] else 0
+        first, rows = roots[keep]
+        for r in roots[1 - keep][1]:
+            self.blocks.remove(r)
+        if not first and not rows:  # nothing says where these are: as drawn
+            self.blocks.append([None, [f"place({(a, b)[keep]}, Location((0, 0, 0)))"]])
+        self.mated.append({a, b})
+        self.blocks.append([None, [(f"# Fusion: {fusion}\n" if fusion else "") + f"{mate} = {code}"]])
+
+    def source_order(self):
+        return dict.fromkeys(p for p, _ in self.blocks if p in self.parts)
+
+    def mating(self, mate, sides, axis):
+        """(part, part, code) of a mate that keeps the parts where they are. `axis`: the joint's, for one that turns or
+        slides; a fastened mate takes any geometry that lines up, the nearest to `axis` first."""
+        from build123d import GeomType
+        caad = sys.modules["caad"]
+        at = {p: matrix(self.where.get(p, UNIT)) for s in sides for p in s}
+        if mate == "fastened":
+            for p in sides[0]:
+                for q in sides[1]:
+                    if same_place(at[p], at[q]):
+                        return p, q, f"fastened({p}, {q})"
+        found = ([], [])
+        for what in ("edge", "face"):
+            for i, (g, part, _) in enumerate(self.kernel._objs(what)):
+                n = 0 if part in sides[0] else 1 if part in sides[1] else None
+                if n is None or g.geom_type not in ((GeomType.CIRCLE, *(() if mate == "revolute" else (GeomType.LINE,))) if what == "edge" else (GeomType.PLANE, GeomType.CYLINDER)):
+                    continue
+                geo = caad._geometry(g, "a joint")
+                world = at[part] * line_of(geo)
+                if mate == "revolute" and not on_line(world, axis) or mate == "slider" and abs(abs(axes(world)[2].dot(axes(axis)[2])) - 1) > 1e-9:
+                    continue  # a slide only needs the direction
+                far = (world.position - axis.position).length if axis else 0.0
+                found[n].append((2 if g.geom_type == GeomType.LINE else int(what == "face" or not g.is_closed), round(far, 3), what, i, part, geo, world))
+        near = [sorted(f, key=lambda x: x[:4])[:NEAREST] for f in found]
+        for x in sorted(((a, b) for a in near[0] for b in near[1] if on_line(a[6], b[6])), key=lambda x: (x[0][0] + x[1][0], x[0][1] + x[1][1])):
+            (_, _, wa, ia, p, ga, _), (_, _, wb, ib, q, gb, _) = x
+            between = at[p].inverse() * at[q]
+            for flip in (False, True):
+                a, b = caad._frames(ga, gb, flip, False, caad._centred(mate, ga, gb))
+                m = a.inverse() * between * b
+                z = turn_of(m)
+                if z is None or mate == "slider" and abs(z) > 1e-6:
+                    continue
+                along = m.position.Z
+                names = [("angle", z), ("offset", along)] if mate != "slider" else [("position", along)]
+                more = "".join(f", {k}={num(round(y, 6))}" for k, y in names if abs(y) > 1e-6) + (", flip=True" if flip else "")
+                ea, eb = (self.kernel.select(w, [i], one=True)["selectors"][0]["expr"] for w, i in ((wa, ia), (wb, ib)))
+                return p, q, f"{mate}({ea}, {eb}{more})"
+        return None
+
+    def check_joints(self, before, first):
+        """The kernel puts every part where Fusion has it, or the joints are left out: {} or {step name: why}."""
+        if len(self.blocks) == len(before[0]) and not self.mated:
+            return
+        try:
+            at = self.run()["assembly"]
+            wrong = [p for p in self.where if p in self.parts and p not in self.used
+                     and not all(abs(x - y) < 2e-3 for r, q in zip(placed_at(at, p) or [[9e9] * 4] * 3, self.where[p]) for x, y in zip(r, q))]
+            why = f"the joints would put {', '.join(wrong[:3])} somewhere else" if wrong else None
+        except Unsupported as e:
+            why = str(e)
+        if why:
+            self.blocks, self.mated, self.stale = before[0], [], True
+            self.steps[first:] = [(n, "missing", [f"{why}; the parts are placed where Fusion has them"] if s == "ok" else t) for n, s, t in self.steps[first:]]
 
     def step(self, f):
         o = f["definition"]["operation"]
@@ -1671,7 +2122,7 @@ class Design:
             raise Unsupported("it's suppressed in Fusion, so it isn't built")
         kind, v = o["kind"], o.get("value")
         if kind == "extrude":
-            self.extrude(v, f["name"])
+            return self.extrude(v, f["name"])
         elif kind in ("fillet", "chamfer"):
             self.rounded(v, f["name"], kind)
         elif kind == "hole":
@@ -1688,6 +2139,10 @@ class Design:
             self.split(v, f["name"])
         elif kind == "place":
             self.insert(v, f["name"])
+        elif kind == "stored":
+            self.stored(v, f["name"])
+        elif kind == "native" and v.get("kind") in ("f3d:Position", "f3d:Snapshot"):
+            return  # a captured position: the parts are placed where they ended up
         elif kind == "datum":
             if self.datum(v):
                 return
@@ -1711,17 +2166,35 @@ class Design:
                     mine += [i] * (i not in mine)
         pending = []  # sketches before the first body: they go into its block
         first = None
-        for member in timeline:
-            f = self.features.get(member.get("value"))
-            if f is None:
-                continue
+        before, first_joint = [], []
+
+        def joints_last():  # they move parts, so they wait until all are in place
+            late = []
+            for member in timeline:
+                f = self.features.get(member.get("value"))
+                if f is None:
+                    continue
+                if f["definition"]["operation"]["kind"] == "joint":
+                    late.append(f)
+                else:
+                    yield f
+            self.now = None
+            try:
+                self.attempt(self.place_parts, later=True)
+            except Unsupported as e:
+                self.steps.append(("Components", "missing", [str(e)]))
+            before.append([[p, list(c)] for p, c in self.blocks])
+            first_joint.append(len(self.steps))
+            yield from late
+        for f in joints_last():
             self.now = f["id"]
+            quick = f["definition"]["operation"]["kind"] in ("stored", "place", "datum", "native", "joint")
             try:
                 if f["id"] in self.sketch_of:
-                    if first is None:
+                    if first is None and not self.parts:
                         first = self.add_part({next(iter(self.finals))} if self.finals else set())
                     got = []
-                    part = self.blocks[-1][0] if self.blocks and self.blocks[-1][0] in self.parts else first
+                    part = self.blocks[-1][0] if self.blocks and self.blocks[-1][0] in self.parts else first or next(iter(self.parts))
                     self.attempt(lambda: got.append(self.write_sketch(self.sketch_of[f["id"]], part)))
                     self.steps.append((f["name"], got[0][1], got[0][0]))
                 else:
@@ -1730,7 +2203,7 @@ class Design:
                         held = self.parts.pop(first)
                         self.taken.discard(first)
                         try:
-                            self.attempt(lambda: self.step(f))
+                            self.attempt(lambda: self.step(f), later=quick)
                         except Exception:
                             self.parts[first] = held
                             self.taken.add(first)
@@ -1738,7 +2211,7 @@ class Design:
                             raise
                     else:
                         said = []
-                        self.attempt(lambda: said.extend(self.step(f) or []))
+                        self.attempt(lambda: said.extend(self.step(f) or []), later=quick)
                         self.steps.append((f["name"], "partly" if said else "ok", said))
                         continue
                     self.steps.append((f["name"], "ok", []))
@@ -1746,6 +2219,7 @@ class Design:
                 self.steps.append((f["name"], "missing", [str(e)]))
             except Exception as e:  # noqa: BLE001 - a record of a shape not met before: the rest still comes across
                 self.steps.append((f["name"], "missing", [f"the importer failed on it ({type(e).__name__}: {str(e)[:150]})"]))
+        self.check_joints(before, first_joint[0])
         return self
 
     def compare(self):
@@ -1778,9 +2252,23 @@ def solids_of(r):
     return [q for x in r for q in solids_of(x)] if isinstance(r, (list, tuple)) else list(r.solids())
 
 
+def box(s):
+    """(min, max) of a shape's bounding box, worked out once."""
+    if not hasattr(s, "_caad_box"):
+        b = s.bounding_box()
+        s._caad_box = tuple(b.min), tuple(b.max)
+    return s._caad_box
+
+
+def measures(s):
+    if not hasattr(s, "_caad_measures"):
+        s._caad_measures = s.volume, s.area, s.center()
+    return s._caad_measures
+
+
 def overlap(a, b):
-    x, y = a.bounding_box(), b.bounding_box()
-    if any(p > q for p, q in zip((*x.min, *y.min), (*y.max, *x.max))):
+    (a0, a1), (b0, b1) = box(a), box(b)
+    if any(p > q for p, q in zip((*a0, *b0), (*b1, *a1))):
         return 0.0
     if same_solid(a, b):  # OpenCascade can find nothing in common between two solids whose every face coincides
         return a.volume
@@ -1788,9 +2276,11 @@ def overlap(a, b):
 
 
 def same_solid(a, b):
-    x, y = a.bounding_box(), b.bounding_box()
-    return abs(a.volume - b.volume) < 1e-6 * b.volume and abs(a.area - b.area) < 1e-6 * b.area and (a.center() - b.center()).length < 1e-4 \
-        and all(abs(p - q) < 1e-3 for p, q in zip((*x.min, *x.max), (*y.min, *y.max)))
+    (a0, a1), (b0, b1) = box(a), box(b)
+    if any(abs(p - q) >= 1e-3 for p, q in zip((*a0, *a1), (*b0, *b1))):
+        return False
+    (va, sa, ca), (vb, sb, cb) = measures(a), measures(b)
+    return abs(va - vb) < 1e-6 * vb and abs(sa - sb) < 1e-6 * sb and (ca - cb).length < 1e-4
 
 
 def touching(a, b):
@@ -1798,6 +2288,41 @@ def touching(a, b):
     if a.distance_to(b) > 1e-6:
         return False
     return a.fuse(b).area < a.area + b.area - 1e-6
+
+
+def matrix(m):
+    """A decoded transform (rows of 3 × 4) as a Location."""
+    from build123d import Plane
+    return Plane(origin=[r[3] for r in m], x_dir=[r[0] for r in m], z_dir=[r[2] for r in m]).location
+
+
+def axes(loc):
+    from build123d import Plane
+    p = Plane(loc)
+    return p.x_dir, p.y_dir, p.z_dir
+
+
+def on_line(a, b):
+    """Are the Z axes of two Locations one line (either way round)?"""
+    za, zb, apart = axes(a)[2], axes(b)[2], b.position - a.position
+    return abs(abs(za.dot(zb)) - 1) < 1e-9 and (apart - za * apart.dot(za)).length < 2e-3
+
+
+def same_place(a, b):
+    return (a.position - b.position).length < 1e-5 and all(x.dot(y) > 1 - 1e-12 for x, y in zip(axes(a), axes(b)))
+
+
+def turn_of(m):
+    """The turn about Z in degrees of a Location that only turns about Z and moves along it, else None."""
+    x, _, z = axes(m)
+    if z.Z < 1 - 1e-9 or math.hypot(m.position.X, m.position.Y) > 1e-3:
+        return None
+    return math.degrees(math.atan2(x.Y, x.X))
+
+
+def line_of(geo):
+    from build123d import Plane
+    return Plane(origin=geo[1], z_dir=geo[2]).location
 
 
 def placed_at(assembly, part):
@@ -1808,53 +2333,100 @@ def placed_at(assembly, part):
 
 def location(m):
     """A decoded transform (rows of a 3 × 4 matrix) as a Location in code."""
-    from build123d import Plane
-    p = Plane(origin=[r[3] for r in m], x_dir=[r[0] for r in m], z_dir=[r[2] for r in m]).location
+    p = matrix(m)
     at, turn = tuple(p.position), tuple(p.orientation)
     return f"Location(({', '.join(num(q) for q in at)})" + (f", ({', '.join(num(q) for q in turn)})" if any(abs(q) > 1e-9 for q in turn) else "") + ")"
 
 
 # --- A whole file ----------------------------------------------------------------------------------
 
-def convert(kernel, doc, step, name):
-    """{file name: source} and the designs, components first."""
-    from build123d import import_step
-    with tempfile.NamedTemporaryFile(suffix=".step") as f:
-        f.write(step)
-        f.flush()
-        solids = list(import_step(f.name).solids())
+def convert(kernel, doc, step, name, linked=()):
+    """{file name: source} and the designs, components first. A design's `imports` are the STEP files it needs. `linked`:
+    the files of the designs it links to (and of those they link to), named as in Fusion; an .f3z has them inside."""
+    import build123d
+    read, kept = build123d.import_step, {}
+
+    def import_step(path):  # every step builds the design again: read each file once
+        key = os.path.abspath(path)
+        if key not in kept:
+            kept[key] = read(path)
+        return copy.copy(kept[key])
+    build123d.import_step = import_step
+    try:
+        return converted(kernel, doc, step, name, Project(linked))
+    finally:
+        build123d.import_step = read
+
+
+class Project:
+    """What the designs of one import share."""
+
+    def __init__(self, linked):
+        self.files, self.imports, self.taken, self.designs = {}, {}, set(), []
+        self.linked = {plain(os.path.splitext(os.path.basename(p))[0]): p for p in linked}
+        self.read = {}  # path -> its design, None while it is being read
+
+
+def plain(name):
+    """A design's name for comparing: files can't hold every character of it."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def converted(kernel, doc, step, name, project):
+    solid = read_bodies(step, doc)
     bodies = [b for b in doc["geometry"]["bodies"] if b["kind"] == "solid"]
-    if len(bodies) != len(solids):
-        raise SystemExit(f"cadmpeg wrote {len(solids)} bodies of {len(bodies)}")
-    solid = dict(zip([b["id"] for b in bodies], solids))
-    root = next((p["id"] for p in doc["model"]["product_definitions"] if p["id"].endswith("#root")), None)
-    scopes = [p["id"] for p in doc["model"]["product_definitions"]]
-    scope_of = {f["id"]: scope(f["id"], scopes, root) for f in doc["design"]["features"]}
+    products = {p["id"]: p for p in doc["model"]["product_definitions"]}
+    occurrences = {o["id"]: o for o in doc["model"]["occurrences"]}
+    used = {o["prototype"] for o in occurrences.values()}
+    # The files in it: the exported design and, in an .f3z, the ones it links to. Components made inside a design are part of its file.
+    own_file = [i for i, p in products.items() if (p.get("storage") or {}).get("kind") == "file"]
+    root = next((i for i in own_file if i.endswith("#root")), None) or next((i for i in own_file if i not in used), None) or next(iter(products), None)
+    of = lambda record: scope(record, own_file, root)  # noqa: E731
     timelines = {}
+    known = {f["id"] for f in doc["design"]["features"]}
     for c in doc["design"]["containers"]:
         members = c["value"].get("members") or []
-        s = next((scope_of[m["value"]] for m in members if m.get("value") in scope_of), None)
-        if s and c["value"].get("kind") == "timeline":
-            timelines.setdefault(s, []).extend(members)
-    products = {p["id"]: p for p in doc["model"]["product_definitions"]}
-    done, files, taken = {}, {}, set()
-    for s in sorted(timelines, key=lambda s: s == root):
+        first = next((m["value"] for m in members if m.get("value") in known), None)
+        if first and c["value"].get("kind") == "timeline":
+            timelines.setdefault(of(first), []).extend(members)
+    linked = {s: {o["prototype"] for i, o in occurrences.items() if o["prototype"] in timelines and s == holder(i, products, of)} for s in timelines}
+    order = []
+    while len(order) < len(timelines):  # a design after those in it
+        ready = [s for s in timelines if s not in order and linked[s] <= {*order, s}] or [s for s in timelines if s not in order]
+        order.append(ready[0])
+    done, files, taken, imports = {}, project.files, project.taken, project.imports
+    for i, p in products.items():  # designs it links to, from files of their own
+        storage = p.get("storage") or {}
+        if storage.get("kind") != "external" or i not in used:
+            continue
+        title = re.sub(r"\.[0-9a-f]{8}-[0-9a-f-]{27}$", "", os.path.splitext(os.path.basename(storage.get("path") or ""))[0]).lstrip("_")
+        path = project.linked.get(plain(title))
+        if path and path not in project.read:
+            project.read[path] = None
+            project.read[path] = converted(kernel, *decode(path), title, project)[1][-1]
+        if path and project.read[path]:
+            done[i] = project.read[path]
+    for s in order:
         product = products.get(s) or {}
         title = product.get("name") or next((f["name"].removeprefix("Component Insert ").rsplit(":", 1)[0] for f in doc["design"]["features"]
-                                             if f["definition"]["operation"]["kind"] == "place" and doc_occurrence(doc, f) == s), None)
-        own = py_name(name if s == root else title, taken, "design")
-        mine = {b["id"]: b for b in bodies if scope(b["id"], scopes, root) == s}
-        at = next((o["transform"] for o in doc["model"]["occurrences"] if o["prototype"] == s), None)
-        if at:  # the STEP file has it where the assembly puts it; its own design has it where it was drawn
-            from build123d import Plane
-            back = Plane(origin=[row[3] for row in at], x_dir=[row[0] for row in at], z_dir=[row[2] for row in at]).location.inverse()
-            solid |= {k: solid[k].moved(back) for k in mine}
-        kernel.set_project({f"designs/{n}.py": src for n, src in files.items()} | {"pyproject.toml": "[tool.caad]\nformat = 1\n"})
+                                             if f.get("name") and f["definition"]["operation"]["kind"] == "place" and doc_occurrence(doc, f) == s), None)
+        own = py_name(name if s == root else title or product.get("label"), taken, "design")
+        mine = {b["id"]: b for b in bodies if of(b["id"]) == s}
         d = done[s] = Design(kernel, doc, s, own, {k: solid[k] for k in mine}, mine, done)
+        d.base = {f"designs/{n}.py": src for n, src in files.items()} | imports | {"pyproject.toml": "[tool.caad]\nformat = 1\n"}
+        kernel.set_project(d.base)
         d.write(timelines[s])
         d.result = d.compare()
         files[own] = d.source()
-    return files, list(done.values())
+        imports |= d.imports
+        project.designs.append(d)
+    return files, project.designs
+
+
+def holder(occurrence, products, of):
+    """The file whose component holds this occurrence."""
+    p = next((i for i, p in products.items() if occurrence in (p.get("occurrences") or [])), None)
+    return p if p and (products[p].get("storage") or {}).get("kind") == "file" else of(p or occurrence)
 
 
 def doc_occurrence(doc, f):

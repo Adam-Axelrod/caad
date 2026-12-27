@@ -26,7 +26,7 @@ import sys
 import warnings
 
 __all__ = ["Constrained", "assembly", "axis", "circular_pattern", "color", "drilled_hole", "edges_of", "facing", "fastened", "flip", "linear_pattern", "onto", "place", "placements", "planar",
-           "plane_on", "plane_through", "points", "regions", "revolute", "shell", "slider", "step_body"]
+           "plane_on", "plane_through", "points", "regions", "revolute", "shell", "slider", "step_body", "wall"]
 
 TOLERANCE = 1e-3  # stored geometry is rounded to 0.001 mm
 solves = []  # per solved sketch: {"line", "dof", "solver", "message"}; CAAD shows it in the timeline
@@ -1013,6 +1013,50 @@ def regions(sketch, *at):
     return Sketch([f.moved(pl) for pl in sketch.output_placements for f in faces])
 
 
+def wall(profile, thickness, side="inside"):
+    """The outline of a sketch as a thin wall, to extrude or revolve: `extrude(wall(sk1.sketch, 3), amount=20)` is a frame
+    3 mm thick, open at both ends. `profile` is a sketch, faces or regions(); holes in it get a wall of their own. The
+    wall is `side` "inside" the outline, "outside" it or "centre"d on it."""
+    from build123d import BuildSketch, Face, Kind, Sketch
+    if isinstance(profile, BuildSketch):
+        profile = profile.sketch
+    faces = [profile] if isinstance(profile, Face) else profile.faces() if hasattr(profile, "faces") else [f for p in profile for f in p.faces()]
+    if not faces:
+        raise ValueError("wall: give a sketch or faces.")
+    if thickness <= 0:
+        raise ValueError(f"wall: the thickness must be more than 0, not {thickness:g}.")
+    ways = {"inside": (0, -1), "outside": (1, 0), "centre": (0.5, -0.5), "center": (0.5, -0.5)}
+    if side not in ways:
+        raise ValueError(f'wall: side is "inside", "outside" or "centre", not {side!r}.')
+    out, in_ = (k * thickness for k in ways[side])
+    made = []
+
+    def ring(wire, big, small):
+        def at(d):
+            if not d:
+                return Face(wire)
+            try:
+                w = Face(wire).outer_wire().offset_2d(d, Kind.INTERSECTION)
+                f = Face(w)
+            except Exception:  # noqa: BLE001 - nothing is left inside, or the outline crosses itself
+                return None
+            return f if (f.area > Face(wire).area) == (d > 0) else None
+        a, b = at(big), at(small)
+        if a is None:
+            raise ValueError(f"wall: this outline can't have a wall {thickness:g} mm thick on that side.")
+        made.extend([a] if b is None else a.cut(b).faces())
+    for f in faces:
+        first = len(made)
+        ring(f.outer_wire(), out, in_)
+        for w in f.inner_wires():  # a hole: the wall is on the other side of its outline
+            ring(w, -in_, -out)
+        if side == "inside":  # nothing outside the shape, or in its holes
+            made[first:] = [p for m in made[first:] for p in m.intersect(f).faces()]
+    if len(made) > 1:
+        made = made[0].fuse(*made[1:]).clean().faces()
+    return Sketch(made)
+
+
 # --- Mates (docs/08): parts placed after the run, along a tree of mates ----------------------------
 #
 # Every part is built where it was drawn. The helpers only record mates and placements in the design's module
@@ -1795,6 +1839,15 @@ def _region_point(face):
     candidates = [(c.X, c.Y)] + [(bb.min.X + bb.size.X * (i + 0.5) / 16, bb.min.Y + bb.size.Y * (j + 0.5) / 16)
                                  for i in range(16) for j in range(16)]
     scored = [(_clearance(rings, x, y), x, y) for x, y in candidates if _inside(rings, x, y)]
+    if len(scored) < 4:  # a thin one, a frame say, that the grid goes past: a little to each side of its boundary
+        for ring in rings:
+            for (ax, ay), (bx, by) in zip(ring, ring[1:] + ring[:1]):
+                long = math.hypot(bx - ax, by - ay)
+                for d in (0.05, 0.02, 0.005, 0.001, -0.001, -0.005, -0.02, -0.05) if long > 1e-9 else ():
+                    off = d * max(bb.size.X, bb.size.Y) / long
+                    x, y = (ax + bx) / 2 - (by - ay) * off, (ay + by) / 2 + (bx - ax) * off
+                    if _inside(rings, x, y):
+                        scored.append((_clearance(rings, x, y), x, y))
     if not scored:
         return (round(c.X, 3), round(c.Y, 3))
     best, x, y = max(scored)

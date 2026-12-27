@@ -20,6 +20,28 @@ def _axes(view):
     return np.array([right, np.cross(back, right), back])
 
 
+def assembled(mesh, assembly):
+    """The mesh with every part where its mates and place() rows put it (the kernel has them where they were drawn)."""
+    placements = (assembly or {}).get("placements") or {}
+    if not mesh.get("parts") or not placements:
+        return mesh
+    positions = np.array(mesh["positions"], float).reshape(-1, 3)
+    indices, edges = np.array(mesh["indices"], int), list(mesh["edges"])
+    for part in mesh["parts"]:
+        m = placements.get(part["name"])
+        if not m:
+            continue
+        m = np.array(m, float).reshape(4, 4)
+        first, count = part["faces"]
+        mine = np.unique(np.concatenate([indices[a:a + n] for a, n in mesh["faces"][first:first + count]] or [np.array([], int)]))
+        positions[mine] = positions[mine] @ m[:3, :3].T + m[:3, 3]
+        first, count = part["edges"]
+        for i in range(first, first + count):
+            points = np.array(edges[i]["points"], float).reshape(-1, 3)
+            edges[i] = {**edges[i], "points": (points @ m[:3, :3].T + m[:3, 3]).ravel()}
+    return {**mesh, "positions": positions.ravel(), "edges": edges}
+
+
 def draw(mesh, colors, view="iso", width=900, height=700):
     w, h = width * OVERSAMPLE, height * OVERSAMPLE
     axes = _axes(view)

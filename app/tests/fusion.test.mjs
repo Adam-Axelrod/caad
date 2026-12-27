@@ -46,5 +46,14 @@ test("a Fusion design comes across with its timeline", { skip: !existsSync(pytho
   assert.match(hub.src, /mirror\(foot\.part, about=Plane\.XZ\)/);
   assert.deepEqual(hub.steps.filter((s) => s[1] !== "ok").map((s) => s[0]), ["Feet"], JSON.stringify(hub.steps));
   assert.deepEqual(hub.result.map((r) => r[3]), [true, true, true, true, true, true], JSON.stringify(hub.result));
+  const cart = out.cart;
+  assert.deepEqual(cart.steps.map((s) => s[1]), cart.steps.map(() => "ok"), JSON.stringify(cart.steps));
+  assert.deepEqual(cart.imports, ["imports/assembly_arm.step", "imports/assembly_wheel.step"], "bodies without a timeline are STEP files");
+  assert.match(cart.src, /insert\(wheel\.part\)/, "a component used twice: two parts");
+  assert.match(cart.src, /^turns = revolute\(arm\..*, wheel\..*angle=-?\d+.*\)$/m, "a revolute joint, turned as in Fusion");
+  assert.match(cart.src, /^stays = fastened\(arm\..*, wheel_2\..*\)$/m, "a rigid joint");
+  assert.doesNotMatch(cart.src, /^place\(/m, "the joints place the parts");
+  assert.match(cart.src, /extrude\(wall\(sk1\.sketch, 2\), amount=5\)/, "a thin extrude");
+  assert.deepEqual(cart.result.map((r) => r[3]), [true, true, true], JSON.stringify(cart.result));
   assert.equal(Math.round(out.wider[0]), 60, "changing the parameter changes the part");
 });
