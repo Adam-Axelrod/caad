@@ -35,12 +35,14 @@ def config():
         with open(os.path.join(folder, "config.json")) as f:
             given = json.load(f)
     token = os.path.join(folder, "token")
+    full = lambda path: os.path.realpath(os.path.expanduser(path))
     return {"port": 7350, "interfaces": ["tailscale0"], **given, "token": open(token).read().strip() if os.path.exists(token) else None,
-            "workspace": os.path.realpath(os.path.expanduser(given.get("workspace", "~/cad-models")))}
+            "workspace": full(given.get("workspace", "~/cad-models")), "folders": {n: full(p) for n, p in given.get("folders", {}).items()}}
 
 
 CONFIG = config()
 ROOT = CONFIG["workspace"]
+FOLDERS = CONFIG["folders"]  # more folders by name, as if they were in the workspace (files.mjs)
 
 
 def fail(text):
@@ -53,11 +55,29 @@ def read(path):
 
 
 def walk():
-    for folder, names, files in os.walk(ROOT):
-        names[:] = sorted(n for n in names if n not in SKIP and not n.startswith("."))
-        for name in sorted(files):
-            if not name.startswith("."):
-                yield os.path.join(folder, name)
+    for top in (ROOT, *FOLDERS.values()):
+        for folder, names, files in os.walk(top):
+            names[:] = sorted(n for n in names if n not in SKIP and not n.startswith(".") and not (folder == ROOT and n in FOLDERS))
+            for name in sorted(files):
+                if not name.startswith("."):
+                    yield os.path.join(folder, name)
+
+
+def inside(path):
+    """The name ("" for the workspace itself) and path of the folder a file is in, or None."""
+    return max(((n, top) for n, top in (("", ROOT), *FOLDERS.items()) if path == top or path.startswith(top + os.sep)), key=lambda x: len(x[1]), default=None)
+
+
+def shown(path):
+    """A file's path in the workspace, as the page has it."""
+    name, top = inside(path) or ("", ROOT)
+    return os.path.normpath(os.path.join(name, os.path.relpath(path, top))).replace(os.sep, "/")
+
+
+def located(path):
+    """The file a workspace path names."""
+    name, _, rest = path.replace(os.sep, "/").partition("/")
+    return os.path.normpath(os.path.join(FOLDERS[name], rest) if name in FOLDERS else os.path.join(ROOT, path))
 
 
 def is_design(path):
@@ -65,24 +85,24 @@ def is_design(path):
 
 
 def find(design):
-    for path in (os.path.join(ROOT, design), os.path.abspath(design)):
+    for path in (located(design), os.path.abspath(design)):
         if os.path.isfile(path):
             path = os.path.realpath(path)
-            if not path.startswith(ROOT + os.sep):
-                fail(f"{path} isn't in the workspace {ROOT}")
+            if not inside(path):
+                fail(f"{path} isn't in the workspace {' or '.join((ROOT, *FOLDERS.values()))}")
             return path
     name = design.removesuffix(".py") + ".py"
     hits = [p for p in walk() if os.path.basename(p) == name and is_design(p)]
     if len(hits) == 1:
         return hits[0]
-    fail(f"More than one design is called {name}: " + ", ".join(os.path.relpath(p, ROOT) for p in hits) if hits
+    fail(f"More than one design is called {name}: " + ", ".join(map(shown, hits)) if hits
          else f"There is no design {design} in {ROOT} (caad list shows them)")
 
 
 def project_of(path):
     """The folder of the project a design is in, or None."""
     folder = os.path.dirname(path)
-    while folder.startswith(ROOT):
+    while inside(folder):
         toml = os.path.join(folder, "pyproject.toml")
         if os.path.exists(toml) and re.search(r"^\s*\[tool\.caad\]", read(toml), re.M):
             return folder
@@ -112,7 +132,7 @@ def open_design(design):
 
 
 def build(kernel, path, src):
-    rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+    rel = shown(path)
     r = kernel.run(src, rel)
     if not r["ok"]:
         e = r["error"]
@@ -165,7 +185,7 @@ def render(a):
 
 def export(a):
     kernel, path, src = open_design(a.design)
-    rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+    rel = shown(path)
     try:
         r = kernel.export_part(src, rel, a.format, a.part)
     except ValueError as e:
@@ -198,7 +218,7 @@ def fusion(a):
 def bring_in(a):
     if not os.path.isfile(a.file) or not a.file.lower().endswith((".f3d", ".f3z")):
         fail(f"{a.file} is no Fusion file (.f3d or .f3z)")
-    folder = os.path.join(ROOT, a.project) if a.project else next((os.path.dirname(p) for p in walk() if os.path.basename(p) == "pyproject.toml" and project_of(p)), None)
+    folder = located(a.project) if a.project else next((os.path.dirname(p) for p in walk() if os.path.basename(p) == "pyproject.toml" and project_of(p)), None)
     if not folder or project_of(os.path.join(folder, "x")) != folder:
         fail(f"There is no project {a.project or ''} in {ROOT}")
     sys.path.insert(0, HERE)
@@ -212,7 +232,7 @@ def bring_in(a):
     files, designs = importer.convert(load(), doc, step, a.name or os.path.splitext(os.path.basename(a.file))[0], a.linked, taken)
     paths = {os.path.join(folder, "designs", f"{n}.py"): src for n, src in files.items()}
     paths |= {os.path.join(folder, *rel.split("/")): data for d in designs for rel, data in d.imports.items()}
-    there = [os.path.relpath(p, ROOT) for p in paths if os.path.exists(p)]
+    there = [shown(p) for p in paths if os.path.exists(p)]
     if there and not a.force:
         fail(f"{', '.join(there)} already exist{'s' if len(there) == 1 else ''}: give another --name, or --force to replace")
     for p, data in paths.items():
@@ -220,7 +240,7 @@ def bring_in(a):
         with open(p, "wb") as f:
             f.write(data if isinstance(data, bytes) else data.encode())
     if a.json:
-        rel = lambda name: os.path.relpath(os.path.join(folder, "designs", f"{name}.py"), ROOT).replace(os.sep, "/")
+        rel = lambda name: shown(os.path.join(folder, "designs", f"{name}.py"))
         tell(result={"report": importer.report(designs), "designs": [{"path": rel(d.name), "name": d.name, "steps": len(d.steps),
             "missing": [[s, "; ".join(notes)] for s, state, notes in d.steps if state == "missing"],
             "partly": [[s, "; ".join(notes)] for s, state, notes in d.steps if state != "missing" and notes],
@@ -228,14 +248,16 @@ def bring_in(a):
             "shapes": [p for p, held in d.parts.items() if held & set(d.shapes_only)]} for d in designs]})
         return 0
     print(importer.report(designs))
-    print("Written: " + ", ".join(os.path.relpath(p, ROOT) for p in paths))
+    print("Written: " + ", ".join(map(shown, paths)))
     return 0 if all(s[1] != "missing" for d in designs for s in d.steps) and all(x[3] for d in designs for x in d.result) else 1
 
 
 def list_designs(a):
     print(f"Workspace {ROOT}")
+    for name, top in FOLDERS.items():
+        print(f"{name}/ is {top}" + ("" if os.path.isdir(top) else ", which isn't there (yet)"))
     for p in walk():
-        rel = os.path.relpath(p, ROOT)
+        rel = shown(p)
         if os.path.basename(p) == "pyproject.toml":
             print(f"{os.path.dirname(rel) or '.'}/  (project)")
         elif is_design(p):

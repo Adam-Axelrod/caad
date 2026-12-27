@@ -27,7 +27,7 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", "
 
 const config = loadConfig();
 await mkdir(config.workspace, { recursive: true });
-const files = new Files(config.workspace);
+const files = new Files(config.workspace, config.folders);
 const imports = new Imports(files, PYTHON);
 if (!existsSync(join(DIST, "index.html"))) { console.error("The app isn't built yet: run service/setup.sh"); process.exit(1); }
 
@@ -145,7 +145,7 @@ const json = (res, value) => res.writeHead(200, { "content-type": "application/j
 
 async function api(req, res, url) {
   const path = url.searchParams.get("path"), call = `${req.method} ${url.pathname.slice(5)}`;
-  if (call === "GET status") return json(res, { workspace: files.root, pages: pages.size });
+  if (call === "GET status") return json(res, { workspace: files.root, folders: config.folders, pages: pages.size });
   if (call === "GET scan") return json(res, await files.scan());
   if (call === "GET revision") return json(res, { revision: await files.revision() });
   if (call === "GET stat") return json(res, await files.stat(path));

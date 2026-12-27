@@ -42,6 +42,7 @@ Run it again after pulling an update. `journalctl --user -u caad` shows the log.
 | | Default | |
 | :-- | :-- | :-- |
 | `workspace` | `~/cad-models` | The models folder |
+| `folders` | `{}` | More folders by name, e.g. `{"robot": "~/robot/cad"}`: each shows in the workspace under its name, for designs that live with something else's code. The service saves files there but **never commits or pushes them**: that repository has its own rules. One that isn't there (yet) is left out |
 | `port` | `7350` | |
 | `interfaces` | `["tailscale0"]` | Network interfaces to listen on besides this computer itself (`127.0.0.1`) |
 | `autocommit` | `true` | When the models folder is a git repository: commit changes after a quiet minute |

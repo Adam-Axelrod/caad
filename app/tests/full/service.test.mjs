@@ -21,8 +21,15 @@ else {
   mkdirSync(join(dir, "config")); mkdirSync(outside); writeFileSync(join(outside, "secret.py"), "x = 1\n");
   cpSync(join(APP, "../examples/caad-examples"), project, { recursive: true });
   symlinkSync(outside, join(ws, "link"));
+  const robot = join(dir, "robot-repo/cad"); // another repository's designs, shown in the workspace as robot/
+  mkdirSync(join(robot, "designs"), { recursive: true });
+  writeFileSync(join(robot, "pyproject.toml"), "[project]\nname = \"robot\"\n\n[tool.caad]\nformat = 1\n");
+  writeFileSync(join(robot, "params.py"), "width = 30\n");
+  writeFileSync(join(robot, "designs/arm.py"), "from build123d import *\nfrom params import width\n\nwith BuildPart() as arm:\n    Box(width, 10, 5)\n");
+  writeFileSync(join(dir, "robot-repo/private.py"), "x = 1\n");
+  symlinkSync(outside, join(robot, "link"));
   const port = await new Promise((resolve) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
-  writeFileSync(join(dir, "config/config.json"), JSON.stringify({ workspace: ws, port, interfaces: [], autocommit: false }));
+  writeFileSync(join(dir, "config/config.json"), JSON.stringify({ workspace: ws, port, interfaces: [], autocommit: false, folders: { robot, later: join(dir, "not-yet") } }));
   const cadmpeg = join(dir, "cadmpeg"); // reads the files tests/fusion.py writes: `cadmpeg dump|convert FILE -o OUT`
   writeFileSync(cadmpeg, `#!/usr/bin/python3
 import json, sys, time
@@ -58,7 +65,7 @@ open(sys.argv[4], "w").write(json.dumps(d["doc"]) if sys.argv[1] == "dump" else 
     check((await fetch(`${url}api/scan`)).status === 401, "the files");
     check((await fetch(`${url}?token=wrong`)).status === 401, "a wrong token");
     check((await api("GET", "scan", { headers: { origin: "https://evil.example" } })).status === 401, "another site's page");
-    for (const p of ["../outside/secret.py", "link/secret.py", ".git/config", "/etc/passwd", "caad-examples/../../outside/secret.py", ""]) {
+    for (const p of ["../outside/secret.py", "link/secret.py", ".git/config", "/etc/passwd", "caad-examples/../../outside/secret.py", "", "robot/../private.py", "robot/link/secret.py", "later/designs/x.py"]) {
       const r = await api("GET", `file?path=${encodeURIComponent(p)}`);
       check(r.status === 400, `${p || "(empty)"} is refused`, r.status);
       check((await api("PUT", `file?path=${encodeURIComponent(p)}`, { body: "x" })).status === 400, `writing ${p || "(empty)"} is refused`);
@@ -183,6 +190,25 @@ open(sys.argv[4], "w").write(json.dumps(d["doc"]) if sys.argv[1] == "dump" else 
     const bad = await cli("check", "bad");
     check(bad.code === 1 && /FAILED at feature 1 \(line 5\)/.test(bad.out), "a design that doesn't build", bad);
     rmSync(join(project, "designs/bad.py"));
+  });
+
+  step("a folder from the settings is one more project: opened, edited, checked and exported where it is", async () => {
+    const arm = join(robot, "designs/arm.py");
+    check(await page.evaluate(async () => (await window.caad.openPart("robot/designs/arm.py")).ok), "it opens");
+    await size(0, 30);
+    writeFileSync(join(robot, "params.py"), "width = 34\n"); // the shared code, changed by an agent
+    await size(0, 34);
+    await page.evaluate(() => window.caad.applyCode("robot/designs/arm.py", window.caad.editor.text.replace("10, 5", "12, 5"), "Wider"));
+    await size(1, 12);
+    for (let i = 0; i < 50 && !readFileSync(arm, "utf8").includes("12, 5"); i++) await sleep(100);
+    check(readFileSync(arm, "utf8").includes("12, 5"), "saved in the other repository");
+    const [list, ok, stl] = [await cli("list"), await cli("check", "arm"), await cli("export", "robot/designs/arm.py")];
+    check(/robot\/designs\/arm\.py {2}parts: arm/.test(list.out) && /later\/ is .*isn't there/.test(list.out), "caad list", list);
+    check(ok.code === 0 && /34\.00 × 12\.00 × 5\.00/.test(ok.out), "caad check", ok);
+    check(stl.code === 0 && existsSync(join(robot, "exports/arm/arm.stl")), "caad export", stl);
+    check((await api("DELETE", "file?path=robot")).status === 400 && (await api("POST", "rename?path=robot&to=other")).status === 400 && existsSync(arm), "the folder itself can't be removed or renamed");
+    await page.evaluate(() => window.caad.openPart("caad-examples/designs/bracket.py"));
+    await size(0, 60);
   });
 
   step("an agent asks the open page what is selected", async () => {
