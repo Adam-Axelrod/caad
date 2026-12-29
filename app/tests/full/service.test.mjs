@@ -1,7 +1,7 @@
 // The PC service end to end (service/): the built app from it, a workspace folder on disk, the native kernel, agents.
 // Needs service/.venv (service/setup.sh) and the built app (npm run build); skipped without them.
 import { after, test } from "node:test";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, cpSync, existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -27,6 +27,13 @@ else {
   writeFileSync(join(robot, "params.py"), "width = 30\n");
   writeFileSync(join(robot, "designs/arm.py"), "from build123d import *\nfrom params import width\n\nwith BuildPart() as arm:\n    Box(width, 10, 5)\n");
   writeFileSync(join(dir, "robot-repo/private.py"), "x = 1\n");
+  // A real repository on its own branch, and two more in the home folder (the test's own) to add.
+  const git = (repo, ...args) => execFileSync("git", ["-C", join(dir, repo), "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+  for (const repo of ["robot-repo", "gripper", "plain"]) { mkdirSync(join(dir, repo), { recursive: true }); git(repo, "init", "-q", "-b", "arm-work"); }
+  mkdirSync(join(dir, "gripper/cad/designs"), { recursive: true });
+  writeFileSync(join(dir, "gripper/cad/pyproject.toml"), "[tool.caad]\nformat = 1\n");
+  writeFileSync(join(dir, "gripper/cad/designs/finger.py"), "from build123d import *\n\nwith BuildPart() as finger:\n    Box(7, 8, 9)\n");
+  git("robot-repo", "add", "-A"); git("robot-repo", "commit", "-qm", "first");
   symlinkSync(outside, join(robot, "link"));
   const port = await new Promise((resolve) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
   writeFileSync(join(dir, "config/config.json"), JSON.stringify({ workspace: ws, port, interfaces: [], autocommit: false, folders: { robot, later: join(dir, "not-yet") } }));
@@ -39,7 +46,7 @@ time.sleep(d.get("wait", 0))
 open(sys.argv[4], "w").write(json.dumps(d["doc"]) if sys.argv[1] == "dump" else d["step"])
 `);
   chmodSync(cadmpeg, 0o755);
-  const env = { ...process.env, CAAD_CONFIG: join(dir, "config"), CAAD_CADMPEG: cadmpeg };
+  const env = { ...process.env, HOME: dir, CAAD_CONFIG: join(dir, "config"), CAAD_CADMPEG: cadmpeg };
   const server = spawn(process.execPath, ["--no-warnings", join(APP, "service/server.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
   const url = `http://127.0.0.1:${port}/`;
   await new Promise((resolve, reject) => { server.stdout.on("data", (d) => /CAAD on/.test(d) && resolve()); server.once("exit", () => reject(new Error("the service stopped"))); });
@@ -207,6 +214,51 @@ open(sys.argv[4], "w").write(json.dumps(d["doc"]) if sys.argv[1] == "dump" else 
     check(ok.code === 0 && /34\.00 × 12\.00 × 5\.00/.test(ok.out), "caad check", ok);
     check(stl.code === 0 && existsSync(join(robot, "exports/arm/arm.stl")), "caad export", stl);
     check((await api("DELETE", "file?path=robot")).status === 400 && (await api("POST", "rename?path=robot&to=other")).status === 400 && existsSync(arm), "the folder itself can't be removed or renamed");
+    await page.evaluate(() => window.caad.openPart("caad-examples/designs/bracket.py"));
+    await size(0, 60);
+  });
+
+  const headings = () => page.$$eval("#parts li.place", (l) => l.map((x) => `${x.querySelector("b").textContent}: ${x.querySelector("small").textContent}`));
+  const menu = (text) => page.waitForFunction((t) => { const b = [...document.querySelectorAll(".menu button.it")].find((x) => x.textContent.includes(t)); b?.click(); return !!b; }, { timeout: 5000 }, text);
+
+  step("Files shows each repository with its branch and what isn't committed; the page reopens where it was", async () => {
+    await page.click("#tab-files");
+    await page.evaluate(() => window.caad.openPart("robot/designs/arm.py"));
+    await size(0, 34);
+    git("robot-repo", "add", "-A"); git("robot-repo", "commit", "-qm", "wider");
+    writeFileSync(join(robot, "params.py"), "width = 36\n");
+    await size(0, 36);
+    await page.waitForFunction(() => [...document.querySelectorAll("#parts li.place small")].some((x) => x.textContent === "arm-work · 1 to commit"), { timeout: 20_000 });
+    const h = await headings();
+    check(h[0] === "models: saved on the PC" && h.includes("robot-repo: arm-work · 1 to commit"), "the headings", h);
+    check(/robot-repo/.test(await page.$eval("#files-foot", (f) => f.textContent)), "the foot says who commits there");
+    await page.reload();
+    await size(0, 36);
+    check(await page.evaluate(() => window.caad.state.path) === "robot/designs/arm.py", "the last design is open again");
+    const icons = await page.evaluate(() => Promise.all([...document.querySelectorAll('link[rel*="icon"]')].map(async (l) => { const r = await fetch(l.href); return `${r.status} ${r.headers.get("content-type")}`; })));
+    check(icons.length === 3 && icons.every((x) => /^200 image\/(png|svg\+xml)/.test(x)), "the browser's icon", icons);
+  });
+
+  step("CAD in another repository: added from the page, taken away with Undo, made a project where there is none", async () => {
+    const settings = () => JSON.parse(readFileSync(join(dir, "config/config.json"), "utf8")).folders;
+    await page.click("#tab-files");
+    await page.click("#new-menu"); await menu("another repository");
+    await page.waitForSelector("#ar-list button", { timeout: 5000 });
+    const offered = await page.$$eval("#ar-list button", (l) => l.map((b) => b.dataset.path));
+    check(offered.join() === "~/gripper/cad,~/plain/cad", "the repositories that aren't shown yet, those with CAD first", offered);
+    await page.click("#ar-list button"); await page.click("#project-panel .primary");
+    await size(0, 7);
+    check(await page.evaluate(() => window.caad.state.path) === "gripper/designs/finger.py" && settings().gripper === "~/gripper/cad" && settings().robot === robot, "its design opens; it's in the settings", settings());
+    await page.click('#parts li.place[data-place="gripper"]', { button: "right" }); await menu("Remove from CAAD");
+    await page.waitForFunction(() => !document.querySelector('#parts li.place[data-place="gripper"]'), { timeout: 5000 });
+    check(!settings().gripper && existsSync(join(dir, "gripper/cad/designs/finger.py")), "taken away, its files kept");
+    await page.waitForFunction(() => { const m = [...document.querySelectorAll("#messages > *")].find((x) => /no longer shown/.test(x.textContent)); const b = m && [...m.querySelectorAll("button")].find((x) => x.textContent === "Undo"); b?.click(); return !!b; }, { timeout: 5000 });
+    await page.waitForSelector('#parts li.place[data-place="gripper"]', { timeout: 5000 });
+    const add = (path, create = "") => api("POST", `places?path=${encodeURIComponent(path)}${create}`);
+    check((await add("~/plain/cad")).status === 400, "no project there: refused unless asked to make one");
+    check((await add("~/plain/cad", "&create=1")).status === 200 && existsSync(join(dir, "plain/cad/designs")) && settings().plain === "~/plain/cad", "made and added");
+    for (const p of ["/etc", "~/../x", "~", "~/.ssh/cad", "~/robot-repo/cad", "~/robot-repo"]) check((await add(p, "&create=1")).status >= 400, `${p} is refused`);
+    check(git("gripper", "status", "--porcelain").includes("cad/") && git("robot-repo", "log", "--oneline").trim().split("\n").length === 2, "nothing is committed there");
     await page.evaluate(() => window.caad.openPart("caad-examples/designs/bracket.py"));
     await size(0, 60);
   });

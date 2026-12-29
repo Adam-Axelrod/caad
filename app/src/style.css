@@ -70,12 +70,14 @@ code { font-family: var(--mono); }
 
 /* --- Top bar -------------------------------------------------------------------------------------------- */
 #topbar { display: flex; align-items: center; gap: 10px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; white-space: nowrap; }
-.brand { font-weight: 750; letter-spacing: .08em; font-size: var(--fs-m); }
-.crumb { display: flex; align-items: center; gap: 6px; max-width: 280px; min-width: 0; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); }
+.brand { width: 28px; height: 28px; flex: none; }
+.crumb { display: flex; align-items: center; gap: 6px; max-width: 340px; min-width: 120px; flex: 0 1 auto; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); }
 .crumb:hover { border-color: var(--faint); }
 .crumb .i { width: 15px; height: 15px; color: var(--faint); }
 .crumb b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .crumb span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.crumb .pj { flex: 0 20 auto; min-width: 28px; } /* the design's name is the last to be cut */
+.crumb .sl { flex: none; }
 .commands { display: flex; align-items: center; gap: 2px; margin-left: 8px; padding: 2px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); min-width: 0; overflow: hidden; }
 .tool { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; min-width: 52px; height: 42px; padding: 2px 6px; border: 0; border-radius: 7px; background: none; color: var(--text); font-size: var(--fs-xs); }
 .tool .i { width: 18px; height: 18px; }
@@ -126,6 +128,23 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 .ws small { color: var(--muted); font-size: var(--fs-xs); }
 .ws .sw { color: var(--faint); width: 16px; height: 16px; }
 
+/* the search and New, above the tree */
+.find-row { display: flex; gap: 6px; margin: 2px 10px 6px; }
+.find-row input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; font-size: var(--fs-s); }
+.find-row input::placeholder { color: var(--muted); }
+.find-row .btn { height: 28px; padding: 0 8px; gap: 4px; }
+.find-row .btn .i { width: 14px; height: 14px; }
+
+/* choosing a repository */
+.pick-list { margin: 6px 16px 10px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px; }
+.pick-list button { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: none; text-align: left; }
+.pick-list button:hover { background: var(--panel-2); }
+.pick-list button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.pick-list button span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-list .i { width: 14px; height: 14px; color: var(--muted); }
+.pick-list small { color: var(--ok); font-size: var(--fs-s); }
+.pick-list p { margin: 6px 8px; }
+
 /* tree rows (files) */
 .tree { list-style: none; margin: 0; padding: 0 0 6px; }
 .tree li { display: flex; align-items: center; gap: 6px; height: 26px; padding-right: 8px; position: relative; font-size: var(--fs-m); white-space: nowrap; cursor: pointer; }
@@ -145,6 +164,15 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 .tree li .acts .i { width: 14px; height: 14px; }
 .tree li.project { font-weight: 600; }
 .tree li.project > .i { color: var(--text); }
+.tree li.place { height: 46px; margin-top: 6px; padding-left: 12px; gap: 8px; background: var(--panel-2); border-block: 1px solid var(--line); }
+.tree li.place:first-child { margin-top: 0; }
+.tree li.place .two { display: flex; flex-direction: column; flex: 1; min-width: 0; line-height: 1.3; }
+.tree li.place b, .tree li.place small { overflow: hidden; text-overflow: ellipsis; }
+.tree li.place b { font-weight: 600; }
+.tree li.place small { color: var(--muted); font-size: var(--fs-s); }
+.tree li.place .warn { color: var(--plane); }
+.tree li.group[tabindex] { cursor: pointer; }
+.tree li.group .chev { width: 12px; height: 12px; margin: 0 1px; }
 .tree li.group { height: 22px; font-size: var(--fs-xs); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); cursor: default; }
 .tree li.group .meta { font-size: var(--fs-xs); }
 .tree li:not(.group):hover { background: var(--panel-2); }
@@ -334,6 +362,13 @@ body.code-hidden:not(.docked) #toggle-code { display: flex; align-items: center;
 body.no-workspace .commands { opacity: .4; pointer-events: none; }
 body.no-workspace main { grid-template-columns: 0 minmax(0, 1fr) auto; }
 body.no-workspace #rail, body.no-workspace #viewcube, body.no-workspace #toggle-left, body.no-workspace #toggle-code { display: none !important; }
+/* A design being opened. It comes after a moment, so one that opens at once doesn't flash. */
+#opening { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 10px; padding: 12px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; pointer-events: none; animation: appear .12s .12s both; }
+#opening[hidden], #overlay:not([hidden]) ~ #opening { display: none; }
+.spinner { width: 20px; height: 20px; flex: none; border: 2.5px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
+body.opening :is(#view canvas, #timeline, #params) { opacity: .35; transition: opacity .12s .12s; }
+@keyframes appear { from { opacity: 0; } }
+@keyframes turn { to { transform: rotate(1turn); } }
 body.no-workspace #overlay { top: auto; bottom: 14px; transform: translateX(-50%); }
 
 /* --- Dock: a dialog, or the code ----------------------------------------------------------------------- */

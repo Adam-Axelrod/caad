@@ -5,11 +5,16 @@ import { copyText } from "./browser";
 import { icon, type IconName } from "./icons";
 import type { FileKind, ProjectFile, ProjectInfo, Recent, Snapshot, Workspace, WorkspaceIndex } from "./project";
 import { partCss } from "./colors";
+import type { Place } from "./service";
 import { esc, inlineName, menu, message, popover, type MenuItem } from "./ui";
 
 export type FilesHost = {
   workspace: () => Workspace | null;
   index: () => WorkspaceIndex;
+  /** Where the projects live, with the PC service (docs/10): repositories, their branch and state. Null without it. */
+  places: () => Place[] | null;
+  addRepository: () => void;
+  removePlace: (place: Place) => void;
   /** All scanned paths (to check names against). */
   paths: () => string[];
   /** The open file. */
@@ -29,7 +34,9 @@ export type FilesHost = {
   makeProject: (folder: string) => void;
   /** The workspace switcher's list: the current one, recent folders, the examples. */
   recents: () => Promise<(Recent & { ready: boolean })[]>;
-  switchTo: (choice: { recent?: Recent; examples?: true; pick?: true }) => void;
+  switchTo: (choice: { recent?: Recent; examples?: true; pick?: true; pc?: true }) => void;
+  /** The name of the PC service's workspace, when it serves the page. */
+  pc: () => string | null;
   forget: (name: string) => void;
   exportPart: (path: string, format: "step" | "stl", part?: string) => void;
   newDesignSource: (name: string) => string;
@@ -69,7 +76,21 @@ export class FilesPanel {
   private shown: string | null = null; // the open part the tree last showed (its project is opened once)
   private known = new Set<string>(); // project roots seen (new ones open when they hold the open file)
 
+  private groups = new Map<string, boolean>(); // "root kind": groups you opened or folded; else exports and print files are folded
+  private filter = "";
+
   constructor(private el: HTMLElement, private host: FilesHost) {}
+
+  /** Show only what has these words in its name (designs, parts, files); "" shows the tree. */
+  find(text: string) { this.filter = text.trim().toLowerCase(); this.render(); }
+
+  /** The place a project's folder or a file is in. */
+  placeOf(path: string): Place | undefined {
+    const places = this.host.places();
+    return places?.find((p) => p.name && (path === p.name || path.startsWith(p.name + "/"))) ?? places?.find((p) => !p.name);
+  }
+
+  private matches(name: string) { return this.filter.split(/\s+/).every((w) => name.toLowerCase().includes(w)); }
 
   /** Redraw the tree from the host's index. */
   render() {
@@ -82,8 +103,16 @@ export class FilesPanel {
       if (open && open !== this.shown && (p.root === "" || open.startsWith(p.root + "/"))) this.expanded.add(p.root);
     }
     this.shown = open;
+    if (this.filter) { this.renderFound(); return; }
     const rows: string[] = [];
-    for (const p of idx.projects) rows.push(...this.projectRows(p));
+    // With the PC service: under the repository each project lives in, the open design's as any other (they keep their place).
+    const places = this.host.places();
+    if (places) for (const place of places) {
+      const own = idx.projects.filter((p) => this.placeOf(p.root) === place);
+      if (place.name === "" && !own.length && !idx.loose.length && places.length > 1) continue;
+      rows.push(this.placeRow(place));
+      for (const p of own) rows.push(...this.projectRows(p));
+    } else for (const p of idx.projects) rows.push(...this.projectRows(p));
     const folders = [...new Set(idx.loose.map((f) => dirOf(f.path)))];
     for (const folder of folders) {
       rows.push(this.row({ cls: "project loose dim", icon: "folder", name: folder ? `${folder}/` : this.host.workspace()?.name ?? "", depth: 0, title: "build123d files that are in no CAAD project",
@@ -107,33 +136,82 @@ export class FilesPanel {
     for (const [kind, label, folder] of KINDS) {
       const files = p.files.filter((f) => f.kind === kind);
       if (!files.length && kind !== "design") continue;
-      rows.push(this.row({ cls: "group", name: label, depth: 1, meta: String(files.length), data: { group: kind, project: p.root } }));
-      for (const f of files) {
+      const design = kind === "design"; // right under the project: they are what it's for
+      const shown = design || this.showsGroup(p, kind) || files.some((f) => f.path === this.host.path());
+      if (!design) rows.push(this.row({ cls: `group${shown ? " open" : ""}`, name: label, depth: 1, chev: shown, meta: String(files.length), data: { group: kind, project: p.root } }));
+      if (shown) for (const f of files) {
         const rel = p.root ? f.path.slice(p.root.length + 1) : f.path;
-        rows.push(this.fileRow(f.path, f.kind, folder && rel.startsWith(folder) ? rel.slice(folder.length) : rel, 2), ...this.partRows(f, 3));
+        rows.push(this.fileRow(f.path, f.kind, folder && rel.startsWith(folder) ? rel.slice(folder.length) : rel, design ? 1 : 2), ...this.partRows(f, 2));
       }
     }
-    const config = `${p.root ? `${p.root}/` : ""}pyproject.toml`;
-    if (this.host.paths().includes(config)) rows.push(this.fileRow(config, "config", "pyproject.toml", 1));
+    const config = this.config(p.root);
+    if (this.host.path() === config) rows.push(this.fileRow(config, "config", "pyproject.toml", 1)); // else in the project's menu
     return rows;
   }
+
+  private config(root: string) { return `${root ? `${root}/` : ""}pyproject.toml`; }
+
+  private showsGroup(p: ProjectInfo, kind: string): boolean {
+    return this.groups.get(`${p.root} ${kind}`) ?? !(kind === "export" || kind === "print");
+  }
+
+  /** A repository's heading: its name, then its branch and whether its files are saved there. */
+  private placeRow(p: Place): string {
+    const n = p.changed, up = p.unpushed ?? 0;
+    const [state, warn, more] = !p.there ? ["not there", true, "This folder is missing: moved, or on another branch?"]
+      : p.branch === null ? ["saved on the PC", false, "This folder is in no git repository: there are no saved versions"]
+      : p.auto ? (n ? ["saving…", false, "A version is saved about a minute after the last change"]
+        : up && p.backup ? [`${up} to back up`, false, "Saved versions that aren't on GitHub yet"]
+        : p.backup ? ["backed up", false, "Every change is saved as a version and backed up by itself"] : ["versions saved", false, "Every change is saved as a version by itself"])
+      : n ? [`${n} to commit`, true, "Saved on the PC, but not committed: CAAD leaves that to you or your agent"]
+      : p.unpushed === null ? ["not on GitHub", true, "This branch hasn't been pushed"]
+      : up ? [`${up} to push`, true, "Committed on the PC, but not pushed"] : ["committed", false, "Nothing to commit or push"];
+    const branch = p.branch && !p.auto ? p.branch : null; // the models folder's is always the same
+    return `<li class="place" data-place="${esc(p.name)}" tabindex="0" title="${esc(`${p.path}\n${more}`)}">${icon(p.branch === null ? "folder" : "branch")}<span class="two"><b>${esc(p.repo)}</b>` +
+      `<small>${branch ? `<span class="br">${esc(branch)}</span> · ` : ""}<span class="${warn ? "warn" : ""}">${esc(String(state))}</span></small></span><span class="acts"><button data-act="more" tabindex="-1" title="More" aria-label="more">${icon("more")}</button></span></li>`;
+  }
+
+  /** The search's answer: the designs with that name or a part of it, and the other files, each with its project. */
+  private renderFound() {
+    const rows: string[] = [];
+    for (const p of this.host.index().projects) {
+      const hits: string[] = [];
+      for (const f of p.files) {
+        const parts = f.kind === "design" ? this.host.parts(f.path, f.parts ?? []) : [];
+        const own = this.matches(baseOf(f.path).replace(/\.py$/, ""));
+        const found = parts.map((name, i) => [name, i] as const).filter(([name]) => this.matches(name));
+        if (own || found.length) hits.push(this.fileRow(f.path, f.kind, baseOf(f.path), 1, false), ...found.map(([name, i]) => this.partRow(f, name, i, 2)));
+      }
+      if (hits.length) rows.push(this.row({ cls: "group in", name: p.name, depth: 0 }), ...hits);
+    }
+    for (const f of this.host.index().loose) if (this.matches(baseOf(f.path))) rows.push(this.fileRow(f.path, f.kind, baseOf(f.path), 1, false));
+    this.el.innerHTML = rows.join("") || `<li class="empty-note">Nothing here is called that.</li>`;
+    this.bind();
+  }
+
+  /** Open the first design found (Enter in the search field). */
+  openFound() { (this.el.querySelector<HTMLElement>("li.part-row, li.design") ?? this.el.querySelector<HTMLElement>("li.file"))?.click(); }
 
   /** A design's parts under it (docs/08), each in its colour: open the design, hover marks the part, F2 renames it. */
   private partRows(f: ProjectFile, depth: number): string[] {
     if (f.kind !== "design" || !this.showsParts(f.path)) return [];
+    return this.host.parts(f.path, f.parts ?? []).map((name, i) => this.partRow(f, name, i, depth));
+  }
+
+  private partRow(f: ProjectFile, name: string, i: number, depth: number): string {
     const open = f.path === this.host.path();
     const colors = this.host.colors(f.path, f.colors);
-    return this.host.parts(f.path, f.parts ?? []).map((name, i) => this.row({ cls: "part-row", swatch: partCss(colors, name, i), name, depth, data: { path: f.path, part: name },
-      title: `${name}: a part of ${baseOf(f.path)}${open ? " · hover to see it in the view" : ""} · F2 renames it`, acts: ["rename", "more"] }));
+    return this.row({ cls: "part-row", swatch: partCss(colors, name, i), name, depth, data: { path: f.path, part: name },
+      title: `${name}: a part of ${baseOf(f.path)}${open ? " · hover to see it in the view" : ""} · F2 renames it`, acts: ["rename", "more"] });
   }
 
   /** Are a design's parts shown under it? Those of the open design, unless folded; others once unfolded. */
   private showsParts(path: string): boolean { return this.designs.get(path) ?? path === this.host.path(); }
 
-  private fileRow(path: string, kind: FileKind | "config", label: string, depth: number): string {
-    const [name, ext] = splitExt(label);
+  private fileRow(path: string, kind: FileKind | "config", label: string, depth: number, foldable = true): string {
+    const [name, ext] = kind === "design" ? [label.replace(/\.py$/, ""), ""] : splitExt(label); // a design is known by its name
     const idx = this.host.index(), f = kind === "design" ? [...idx.projects.flatMap((p) => p.files), ...idx.loose].find((x) => x.path === path) : undefined;
-    const parts = f ? this.host.parts(path, f.parts ?? []).length : 0;
+    const parts = f && foldable ? this.host.parts(path, f.parts ?? []).length : 0;
     const folds = parts > 0 && !this.showsParts(path);
     return this.row({ cls: `file ${kind}${path === this.host.path() ? " active" : ""}${parts && !folds ? " open" : ""}`, icon: ICON[kind], name, ext, depth, data: { path, kind },
       chev: parts ? !folds : undefined, meta: folds ? plural(parts, "part") : undefined, title: path,
@@ -144,10 +222,10 @@ export class FilesPanel {
     meta?: string; agent?: boolean; err?: boolean; acts?: IconName[] }): string {
     const chev = o.chev === undefined ? '<span class="nochev"></span>' : icon("chevron", "chev");
     const data = Object.entries(o.data ?? {}).map(([k, v]) => ` data-${k}="${esc(v)}"`).join("");
-    const focusable = !o.cls.startsWith("group");
+    const focusable = !o.cls.startsWith("group") || o.chev !== undefined;
     const acts = o.acts?.length ? `<span class="acts">${o.acts.map((a) => `<button data-act="${a}" tabindex="-1" title="${a === "plus" ? "New design" : a === "rename" ? "Rename · F2" : "More"}" aria-label="${a}">${icon(a)}</button>`).join("")}</span>` : "";
     return `<li class="${o.cls}"${data}${focusable ? ' tabindex="0"' : ""}${o.title ? ` title="${esc(o.title)}"` : ""} style="padding-left:${8 + o.depth * 14}px${o.swatch ? `;--swatch:${o.swatch}` : ""}">` +
-      `${o.cls.startsWith("group") ? '<span class="nochev"></span>' : chev}${o.icon ? icon(o.icon) : ""}${o.swatch ? '<span class="swatch"></span>' : ""}<span class="tn">${esc(o.name)}${o.ext ? `<span class="ext">${esc(o.ext)}</span>` : ""}</span>` +
+      `${chev}${o.icon ? icon(o.icon) : ""}${o.swatch ? '<span class="swatch"></span>' : ""}<span class="tn">${esc(o.name)}${o.ext ? `<span class="ext">${esc(o.ext)}</span>` : ""}</span>` +
       `<span class="meta">${o.agent ? '<i class="mark-agent" title="Changed by the agent"></i>' : ""}${o.err ? '<i class="mark-err" title="Fails to build"></i>' : ""}${esc(o.meta ?? "")}</span>${acts}</li>`;
   }
 
@@ -159,6 +237,8 @@ export class FilesPanel {
         if (act === "rename") { e.stopPropagation(); this.rename(li); return; }
         if (act === "more") { e.stopPropagation(); const r = (e.target as HTMLElement).getBoundingClientRect(); this.contextMenu(li, { x: r.left, y: r.bottom + 4 }); return; }
         if (li.classList.contains("editing")) return;
+        if (li.dataset.place !== undefined) { const r = li.getBoundingClientRect(); this.contextMenu(li, { x: r.left + 12, y: r.bottom + 2 }); return; }
+        if (li.dataset.group) { this.toggleGroup(li); return; }
         if (li.dataset.project !== undefined && !li.dataset.path) { this.toggle(li.dataset.project); return; }
         if (li.dataset.kind === "design" && (e.target as HTMLElement).closest(".chev")) { e.stopPropagation(); this.fold(li.dataset.path!); return; }
         const path = li.dataset.path;
@@ -179,6 +259,9 @@ export class FilesPanel {
           e.preventDefault();
           const all = [...this.el.querySelectorAll<HTMLElement>("li[tabindex]")];
           all[all.indexOf(li) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+        } else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && li.dataset.group) {
+          e.preventDefault();
+          if (li.classList.contains("open") !== (e.key === "ArrowRight")) this.toggleGroup(li);
         } else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && li.dataset.project !== undefined && !li.dataset.path) {
           e.preventDefault();
           if (this.expanded.has(li.dataset.project) !== (e.key === "ArrowRight")) this.toggle(li.dataset.project);
@@ -196,6 +279,13 @@ export class FilesPanel {
     this.designs.set(path, !this.showsParts(path));
     this.render();
     this.el.querySelector<HTMLElement>(`li.design[data-path="${CSS.escape(path)}"]`)?.focus({ preventScroll: true });
+  }
+
+  private toggleGroup(li: HTMLElement) {
+    const { project, group } = li.dataset as { project: string; group: string };
+    this.groups.set(`${project} ${group}`, !li.classList.contains("open"));
+    this.render();
+    this.el.querySelector<HTMLElement>(`li.group[data-project="${CSS.escape(project)}"][data-group="${group}"]`)?.focus({ preventScroll: true });
   }
 
   private toggle(root: string) {
@@ -216,7 +306,16 @@ export class FilesPanel {
     const ws = this.host.workspace();
     if (!ws) return;
     const path = li.dataset.path;
-    if (path && li.dataset.part) {
+    if (li.dataset.place !== undefined) {
+      const p = this.host.places()?.find((x) => x.name === li.dataset.place);
+      if (!p) return;
+      menu(at, [{ header: p.path, items: [
+        ...(p.name === "" ? [{ label: "New project…", icon: "folder", run: () => this.host.newProject() } satisfies MenuItem]
+          : p.there ? [{ label: "New design", icon: "part", run: () => this.newFile(p.name, "design") } satisfies MenuItem] : []),
+        { label: "Copy path", icon: "copy", run: () => copyText(p.path) },
+        ...(p.name === "" ? [] : ["-", { label: "Remove from CAAD", icon: "x", meta: "keeps its files", run: () => this.host.removePlace(p) }] satisfies MenuItem[]),
+      ] }]);
+    } else if (path && li.dataset.part) {
       const part = li.dataset.part;
       const into = this.host.insertTarget(path);
       menu(at, [{ header: `${part} · part of ${baseOf(path)}`, items: [
@@ -246,6 +345,8 @@ export class FilesPanel {
     } else if (li.dataset.project !== undefined) {
       const root = li.dataset.project;
       const p = this.host.index().projects.find((x) => x.root === root);
+      const added = !!root && this.placeOf(root)?.name === root; // the folder of another repository: not CAAD's to rename or delete
+      const fixed = root === "" || added, config = this.config(root);
       const n = this.host.paths().filter((x) => root === "" || x.startsWith(root + "/")).length;
       menu(at, [{ header: p?.name ?? root, items: [
         { label: "New design", icon: "part", meta: "designs/", run: () => this.newFile(root, "design") },
@@ -253,10 +354,12 @@ export class FilesPanel {
         { label: "Import STEP file…", icon: "import", meta: "imports/", run: () => this.host.importStep(root) },
         ...this.fusionItem(root),
         "-",
-        { label: "Rename", icon: "rename", key: "f2", disabled: root === "", run: () => this.rename(li) },
-        { label: "Duplicate", icon: "copy", disabled: root === "", run: () => this.duplicate(root) },
-        "-",
-        { label: "Delete project", icon: "trash", danger: true, disabled: root === "", meta: plural(n, "file"), run: () => this.remove(root) },
+        ...(this.host.paths().includes(config) ? [{ label: "Project file", icon: "fileCog", meta: "pyproject.toml", run: () => this.host.open(config) } satisfies MenuItem] : []),
+        ...(fixed ? [] : [
+          { label: "Rename", icon: "rename", key: "f2", run: () => this.rename(li) },
+          { label: "Duplicate", icon: "copy", run: () => this.duplicate(root) },
+          "-",
+          { label: "Delete project", icon: "trash", danger: true, meta: plural(n, "file"), run: () => this.remove(root) }] satisfies MenuItem[]),
       ] }]);
     }
   }
@@ -278,8 +381,11 @@ export class FilesPanel {
       { label: "Import STEP file…", icon: "import" as IconName, meta: "imports/", run: () => this.host.importStep(project.root) },
       ...this.fusionItem(project.root),
     ] });
-    sections.push({ header: "In the workspace", items: [{ label: "New project…", icon: "folder" as IconName, run: () => this.host.newProject(),
+    const places = this.host.places();
+    sections.push({ header: places ? `In ${places[0].repo}` : "In the workspace", items: [{ label: "New project…", icon: "folder" as IconName, run: () => this.host.newProject(),
       disabled: idx.projects.some((p) => p.root === "") }] });
+    if (places) sections.push({ header: "On this PC", items: [{ label: "CAD in another repository…", icon: "branch" as IconName, run: () => this.host.addRepository() }] },
+      { items: [{ label: "Examples, or a folder on this device…", icon: "swap" as IconName, run: () => { void this.switcher(anchor); } }] });
     menu(anchor, sections, { className: "new-menu" });
   }
 
@@ -288,6 +394,7 @@ export class FilesPanel {
   /** A new design (in designs/) or shared code file (in the project's folder): a row in the tree to type its name in. */
   async newFile(root: string, kind: "design" | "shared") {
     if (!this.host.workspace()) return;
+    if (this.filter) { this.filter = ""; const f = document.getElementById("find") as HTMLInputElement | null; if (f) f.value = ""; }
     this.expanded.add(root);
     this.render();
     const folder = `${root ? `${root}/` : ""}${kind === "design" ? "designs/" : ""}`;
@@ -295,10 +402,10 @@ export class FilesPanel {
     const proj = this.el.querySelector<HTMLElement>(`li.project[data-project="${CSS.escape(root)}"]`);
     const temp = document.createElement("li");
     temp.className = "file new";
-    temp.style.paddingLeft = `${8 + 2 * 14}px`;
+    temp.style.paddingLeft = `${8 + (kind === "design" ? 1 : 2) * 14}px`;
     temp.innerHTML = `<span class="nochev"></span>${icon(ICON[kind])}<span class="tn"></span>`;
-    if (group) {
-      let last: Element = group;
+    if (group || (kind === "design" && proj)) {
+      let last: Element = group ?? proj!;
       while (last.nextElementSibling?.matches("li.file, li.part-row") && (last.nextElementSibling as HTMLElement).dataset.path?.startsWith(folder)) last = last.nextElementSibling;
       last.after(temp);
     } else (proj ?? this.el.lastElementChild ?? this.el).after(temp);
@@ -329,8 +436,9 @@ export class FilesPanel {
       return;
     }
     const path = li.dataset.path ?? li.dataset.project;
-    if (!path || li.dataset.kind === "config") return;
+    if (!path || li.dataset.kind === "config" || li.dataset.group) return;
     const isProject = !li.dataset.path;
+    if (isProject && this.placeOf(path)?.name === path) return; // another repository's folder
     const [stem, ext] = isProject ? [baseOf(path), ""] : splitExt(baseOf(path));
     const dir = dirOf(path);
     const taken = new Set(this.host.paths().map((p) => isProject ? p.split("/").slice(0, dir ? dir.split("/").length + 1 : 1).join("/") : p));
@@ -417,7 +525,9 @@ export class FilesPanel {
       return d < 1 ? "today" : d < 2 ? "yesterday" : d < 7 ? "this week" : d < 31 ? `${Math.round(d / 7)} weeks ago` : new Date(t).toLocaleDateString(undefined, { month: "long" });
     };
     const el = document.createElement("div");
+    const pc = this.host.pc();
     el.innerHTML = `<div class="h">Workspaces</div>` +
+      (pc ? `<button class="it${ws?.name === pc && this.host.places() ? " current" : ""}" data-pc>${icon("monitor")}<span class="two">${esc(pc)}<small>your models on the PC</small></span></button>` : "") +
       recents.map((r, i) => `<div class="row-x"><button class="it${ws?.name === r.name && ws.writable ? " current" : ""}" data-recent="${i}">${icon("folder")}<span class="two">${esc(r.name)}` +
         `<small>${[r.projects ? plural(r.projects, "project") : "", ws?.name === r.name && ws.writable ? "open" : ago(r.t)].filter(Boolean).join(" · ")}</small></span>` +
         `${!r.ready && !(ws?.name === r.name && ws.writable) ? '<span class="tag-warn">click to reconnect</span>' : ws?.name === r.name && ws.writable ? icon("check") : ""}</button>` +
@@ -428,6 +538,8 @@ export class FilesPanel {
     const { el: pop, close } = popover(anchor, el, "switcher");
     pop.querySelectorAll<HTMLButtonElement>("[data-recent]").forEach((b) => { b.onclick = () => { close(); this.host.switchTo({ recent: recents[Number(b.dataset.recent)] }); }; });
     pop.querySelectorAll<HTMLButtonElement>("[data-forget]").forEach((b) => { b.onclick = () => { this.host.forget(b.dataset.forget!); b.parentElement!.remove(); }; });
+    const back = pop.querySelector<HTMLButtonElement>("[data-pc]");
+    if (back) back.onclick = () => { close(); this.host.switchTo({ pc: true }); };
     pop.querySelector<HTMLButtonElement>("[data-examples]")!.onclick = () => { close(); this.host.switchTo({ examples: true }); };
     pop.querySelector<HTMLButtonElement>("[data-pick]")!.onclick = () => { close(); this.host.switchTo({ pick: true }); };
     pop.querySelector<HTMLButtonElement>("button.it")?.focus();

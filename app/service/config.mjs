@@ -22,6 +22,7 @@ export function loadConfig() {
     autocommit: true, // when the workspace is a git repository
     autopush: false, // and push the commits to the branch's remote
     ...given,
+    file,
     workspace: full(given.workspace ?? "~/cad-models"),
     folders, // more folders, shown in the workspace under these names: never committed or pushed by the service
     token: readFileSync(tokenFile, "utf8").trim(),

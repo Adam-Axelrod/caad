@@ -37,8 +37,8 @@ await page.click("#tab-files");
 
 step("the examples are a workspace with one project: files grouped by kind", async () => {
   const t = await tree();
-  check(JSON.stringify(t) === JSON.stringify(["project:caad-examples", "group:Designs", "design active:bracket.py", "part-row:bracket", "design:plate.py",
-    "design:pump_body.py", "design:snap_box.py", "group:Shared code", "shared:params.py", "config:pyproject.toml"]),
+  check(JSON.stringify(t) === JSON.stringify(["project:caad-examples", "design active:bracket", "part-row:bracket", "design:plate",
+    "design:pump_body", "design:snap_box", "group:Shared code", "shared:params.py"]),
     "the browser shows the project and its files by kind, the open design's parts under it", t);
   const meta = await page.$eval('#parts li.design[data-path="caad-examples/designs/snap_box.py"] .meta', (m) => m.textContent);
   check(meta === "2 parts", "a folded design says how many parts it has", meta);
@@ -49,7 +49,7 @@ step("a design's parts in the tree: a click opens the design, hover marks the pa
   const lid = '#parts li.part-row[data-path="caad-examples/designs/snap_box.py"][data-part="lid"]';
   // A design's arrow shows its parts, and folds them again; the open design's too.
   await page.click('#parts li.design[data-path="caad-examples/designs/snap_box.py"] .chev');
-  check((await tree()).join().includes("design:snap_box.py,part-row:box,part-row:lid"), "unfolded", await tree());
+  check((await tree()).join().includes("design:snap_box,part-row:box,part-row:lid"), "unfolded", await tree());
   await page.click('#parts li.design[data-path="caad-examples/designs/bracket.py"] .chev');
   check(!(await tree()).includes("part-row:bracket") && await path() === "caad-examples/designs/bracket.py", "the open design folds too, and stays open", await tree());
   await page.focus('#parts li.design[data-path="caad-examples/designs/bracket.py"]');
@@ -72,7 +72,7 @@ step("a design's parts in the tree: a click opens the design, hover marks the pa
   await builds("caad-examples/designs/snap_box.py", () => typeName("cover"));
   const src = await page.evaluate(() => window.caad.editor.text);
   check(/with BuildPart\(\) as cover:/.test(src) && !/as lid:/.test(src), "the part is renamed", src);
-  check((await tree()).join().includes("design active:snap_box.py,part-row:box,part-row:cover"), "the tree follows", await tree());
+  check((await tree()).join().includes("design active:snap_box,part-row:box,part-row:cover"), "the tree follows", await tree());
   await page.evaluate(() => window.caad.undo());
   await page.waitForFunction(() => /as lid:/.test(window.caad.editor.text), { timeout: 10_000 });
   await app.built();
@@ -155,7 +155,10 @@ step("export: the design's STEP as exports/<design>.step, its STL per part in ex
   check(exp.step.startsWith("ISO-10303-21;") && exp.size > 10_000 && /^STL Exported/.test(exp.stl), "exported bracket.step and bracket/bracket.stl", exp);
   check(/^Exported caad-examples\/exports\/bracket\/bracket\.stl \(\d+ kB\) · the examples keep it in this page: click it under Exports to download$/.test(exp.status),
     "the message says where; no Download button", exp.status);
-  check((await tree()).join().includes("group:Exports,export:bracket.step,export:bracket/bracket.stl"), "listed under Exports", await tree());
+  const list = await tree();
+  check(list.includes("group:Exports") && !list.some((x) => x.startsWith("export:")), "Exports is there, folded", list);
+  await page.evaluate(() => [...document.querySelectorAll("#parts li.group")].find((g) => /Exports/.test(g.textContent)).click());
+  check((await tree()).join().includes("group:Exports,export:bracket.step,export:bracket/bracket.stl"), "a click lists them", await tree());
 });
 
 step("New project: a docked dialog; a folder with a pyproject.toml, params.py and designs/design.py; a new design goes into it", async () => {
@@ -180,7 +183,7 @@ step("New project: a docked dialog; a folder with a pyproject.toml, params.py an
   await page.keyboard.type("2lid");
   check(/Python names/.test(await page.$eval("#parts .hint", (h) => h.textContent)), "a name starting with a digit is refused, saying why");
   await builds("fermenter/designs/lid.py", () => typeName("lid"));
-  check((await tree()).join().includes("project:fermenter,group:Designs,design:design.py,design active:lid.py,group:Shared code"), "the new design goes into the open project's designs/; no part until a feature makes a solid", await tree());
+  check((await tree()).join().includes("project:fermenter,design:design,design active:lid,group:Shared code"), "the new design goes into the open project's designs/; no part until a feature makes a solid", await tree());
 });
 
 step("the top bar's project and design: a menu of the designs, the open project's first; a click switches", async () => {
@@ -189,10 +192,41 @@ step("the top bar's project and design: a menu of the designs, the open project'
   const rows = await page.$$eval(".menu.parts-menu .h, .menu.parts-menu button.it", (l) => l.map((x) => x.classList.contains("h") ? `[${x.textContent}]` : x.querySelector(".l").textContent + (x.querySelector(".meta") ? `(${x.querySelector(".meta").textContent})` : "")));
   check(rows.join() === "[fermenter],design,lid(open),[caad-examples],bracket,plate,pump_body,snap_box,All files", "the open project's designs first, the open one marked, then the other project's, then All files", rows);
   await builds("caad-examples/designs/plate.py", () => page.evaluate(() => [...document.querySelectorAll(".menu.parts-menu button.it")].find((b) => b.querySelector(".l").textContent === "plate").click()));
-  check(/plate\.py/.test(await page.$eval("#crumb", (c) => c.textContent)), "a click opens that design", await page.$eval("#crumb", (c) => c.textContent));
+  check(/caad-examples.*plate/s.test(await page.$eval("#crumb", (c) => c.textContent)) && await page.title() === "plate · caad-examples – CAAD", "a click opens that design", await page.$eval("#crumb", (c) => c.textContent));
   await page.click("#crumb");
   await page.waitForSelector(".menu.parts-menu", { timeout: 5000 });
   await builds("fermenter/designs/lid.py", () => page.evaluate(() => [...document.querySelectorAll(".menu.parts-menu button.it")].find((b) => b.querySelector(".l").textContent === "lid").click()));
+});
+
+step("the search (Ctrl+P): designs and parts by name, in every project; Enter opens, Esc shows all again", async () => {
+  await page.keyboard.down("Control"); await page.keyboard.press("p"); await page.keyboard.up("Control");
+  check(await page.evaluate(() => document.activeElement.id) === "find", "Ctrl+P goes to the search");
+  await page.keyboard.type("lid");
+  const rows = await tree();
+  check(rows.join().includes("design active:lid") && rows.join().includes("design:snap_box,part-row:lid") && !rows.join().includes("plate"), "a design, and a part of another", rows);
+  await page.evaluate(() => { const f = document.getElementById("find"); f.value = "nothing-like-it"; f.dispatchEvent(new Event("input")); });
+  check(/Nothing here/.test(await page.$eval("#parts", (t) => t.textContent)), "nothing found is said");
+  await page.evaluate(() => { const f = document.getElementById("find"); f.value = "pump"; f.dispatchEvent(new Event("input")); });
+  await builds("caad-examples/designs/pump_body.py", () => page.keyboard.press("Enter"));
+  await page.focus("#find");
+  await page.keyboard.press("Escape");
+  check(await page.$eval("#find", (f) => f.value) === "" && (await tree()).includes("project:fermenter"), "Esc shows everything again", await tree());
+  await builds("fermenter/designs/lid.py", () => page.evaluate(() => window.caad.openPart("fermenter/designs/lid.py")));
+});
+
+step("a design being opened says so over the view until it's built; a file that can't be read doesn't leave it there", async () => {
+  const opening = () => page.evaluate(() => document.getElementById("opening").hidden ? null : document.getElementById("opening").textContent);
+  const during = await page.evaluate(() => { void window.caad.openPart("caad-examples/designs/pump_body.py"); return document.getElementById("opening").textContent + document.getElementById("opening").hidden; });
+  check(during === "Opening pump_body…false", "at once, by name", during);
+  await page.waitForFunction(() => window.caad.state.path === "caad-examples/designs/pump_body.py" && window.caad.state.result, { timeout: 60_000 });
+  check(await opening() === null, "gone when it's built");
+  // Two clicks in a row: the last one's name, and gone after its build.
+  const last = await page.evaluate(() => { void window.caad.openPart("caad-examples/designs/plate.py"); void window.caad.openPart("fermenter/designs/lid.py"); return document.getElementById("opening").textContent; });
+  check(last === "Opening lid…", "the last one clicked", last);
+  await page.waitForFunction(() => window.caad.state.path === "fermenter/designs/lid.py" && window.caad.state.result && document.getElementById("opening").hidden, { timeout: 60_000 });
+  await page.evaluate(() => window.caad.openPart("fermenter/designs/gone.py").catch(() => {}));
+  check(await opening() === null, "nor after a file that isn't there");
+  await builds("fermenter/designs/lid.py", () => page.evaluate(() => window.caad.openPart("fermenter/designs/lid.py")));
 });
 
 step("rename a design in the tree (F2): the file and the imports of it follow; Undo renames it back", async () => {
@@ -240,7 +274,7 @@ step("duplicate and delete: at once, with Undo; a whole project too", async () =
 
 step("a build123d file in no project: listed under its folder; Make a project", async () => {
   await builds("loose/widget.py", () => page.evaluate(() => window.caad.applyCode("loose/widget.py", "from build123d import *\n\nwith BuildPart() as widget:\n    Box(5, 5, 5)\n")));
-  check((await tree()).join().includes("project loose:loose/,design active:widget.py,part-row:widget") && /Make loose a project/.test(await page.$eval("#parts [data-make]", (b) => b.textContent)),
+  check((await tree()).join().includes("project loose:loose/,design active:widget,part-row:widget") && /Make loose a project/.test(await page.$eval("#parts [data-make]", (b) => b.textContent)),
     "a loose part is listed under its folder, with Make a project", await tree());
   await page.click("#parts [data-make]");
   await page.waitForFunction(() => window.caad.state.index.projects.some((p) => p.root === "loose"), { timeout: 10_000 });

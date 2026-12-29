@@ -2,7 +2,7 @@
 // its rules (24 px grid, 2 px stroke, round caps and joins). All bundled: nothing is fetched.
 import {
   ArrowLeftRight, Box, Check, ChevronDown, ChevronRight, Circle, Code, Copy, Crosshair, Download, Ellipsis, Eraser, Eye, EyeOff, FileCode, FileCog,
-  FileBox, FileDown, Folder, FolderOpen, History, Import, Keyboard, Link, Lock, Maximize, MessageSquare, MessagesSquare, Monitor, Moon, MousePointer2, Move, Palette, PenLine, Pencil, Plus, Redo2, Scissors,
+  FileBox, FileDown, Folder, FolderOpen, GitBranch, History, Import, Keyboard, Link, Lock, Maximize, MessageSquare, MessagesSquare, Monitor, Moon, MousePointer2, Move, Palette, PenLine, Pencil, Plus, Redo2, Scissors,
   Settings, Sparkles, Square, Sun, Trash2, TriangleAlert, Undo2, X, type IconNode,
 } from "lucide";
 
@@ -11,7 +11,7 @@ const own = (d: string): IconNode => [...d.matchAll(/<(\w+) ([^>]*?)\/>/g)].map(
 
 const ICONS = {
   // general (Lucide)
-  undo: Undo2, redo: Redo2, folder: Folder, folderOpen: FolderOpen, settings: Settings, code: Code, chevron: ChevronRight,
+  undo: Undo2, redo: Redo2, folder: Folder, folderOpen: FolderOpen, branch: GitBranch, settings: Settings, code: Code, chevron: ChevronRight,
   down: ChevronDown, part: Box, fileCode: FileCode, fileCog: FileCog, fileDown: FileDown, fileBox: FileBox, import: Import, more: Ellipsis, lock: Lock,
   alert: TriangleAlert, swap: ArrowLeftRight, agent: Sparkles, plus: Plus, trash: Trash2, rename: Pencil, copy: Copy,
   target: Crosshair, check: Check, x: X, history: History, sun: Sun, moon: Moon, monitor: Monitor, download: Download,

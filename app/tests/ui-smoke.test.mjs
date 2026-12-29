@@ -27,7 +27,7 @@ const canvasAt = async (fx, fy) => { const b = await (await page.$("#view canvas
 step("the first part builds, its files and features listed", async () => {
   check(/^built:/.test(await status()), `status: ${await status()}`);
   const parts = await page.$$eval("#parts li", (lis) => lis.map((l) => l.querySelector(".tn")?.textContent ?? l.textContent));
-  check(parts.includes("bracket.py") && parts.includes("pump_body.py"), "the examples are listed", parts);
+  check(parts.includes("bracket") && parts.includes("pump_body"), "the examples are listed", parts);
   const s = await statuses();
   check(s.length === 6 && s.every((x) => x === "ok"), "six features, all built", s);
   const builds = await page.evaluate(() => window.caad.state.result.gen); // the worker counts its builds

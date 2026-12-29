@@ -44,16 +44,21 @@ The mock-ups stay as the reference until 1.5e has moved their tokens into the ap
 ```
 
 - **Top bar:**
-  - On the left: the name, then the open project and part. Clicking them opens a menu of the workspace's parts (the open project's first, the open part marked) to switch to, and *All files*, which opens the Files tab.
+  - On the left: the icon (`public/icon.svg`, also the browser tab's), then the open project and design (without `.py`). Clicking them opens a menu of the workspace's parts (the open project's first, the open part marked) to switch to, and *All files*, which opens the Files tab.
   - Then the mode's commands in one group, as icon and label buttons. A mode's primary action (*Finish* in a sketch) closes the group, filled with the accent colour.
   - On the right: undo and redo, the agent's status (a dot and its name) and settings (theme, the version).
   - Nothing else: build times go into the status line's tooltip.
 - **Rail:** one panel with a switch between **Files** (the workspace: its projects and their files by kind, doc 07) and **Timeline** (the open part's features, its parameters at the foot). The rail can be collapsed; in slice mode Timeline becomes **Plate** ([11](11-slicing.md)).
+  - **Search** (<kbd>Ctrl</kbd>+<kbd>P</kbd>) and *New* head the Files tab. The search lists the designs and parts with that name in every project; <kbd>Enter</kbd> opens the first.
+  - **Repositories** (PC service): projects are listed under the repository they live in, as a heading with its branch and state (*backed up*, *2 to commit*, *1 to push*), since saving means something else in each: CAAD commits in the models folder only. The foot says which holds for the open design. Another repository's CAD folder is added with *New → CAD in another repository…*.
+  - **A project's designs** come right under it, without a *Designs* heading; the other kinds have headings that fold, *Exports* and *Print* folded at first. `pyproject.toml` is in the project's menu.
+  - The page reopens on the design that was open last.
 - **View:** everything else.
   - The view cube sits top right, and the sketch status (sketch name, degrees of freedom) top left in sketch mode.
   - The status line sits bottom left: file, built, volume, size.
   - The selection chip shows above it only while something is selected: what it is, its measurements first, and the selector behind *Code*.
   - Messages appear bottom centre.
+  - While another design opens, a spinner with its name is in the middle, and the last design and its timeline are faded.
 - **Dock:** one thing at a time, docked on the right, never over the part.
   - **Dialogs** are 312 px wide.
   - **The code** is 380 px by default, resizable, and the width is remembered.

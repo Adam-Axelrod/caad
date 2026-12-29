@@ -38,6 +38,20 @@ export async function startImport(project: string, files: File[]): Promise<Impor
 }
 export const stopImport = async (id: number): Promise<ImportJob> => (await call("POST", "import/stop", { id: String(id) })).json();
 
+/** Where projects live on the PC (service/places.mjs): the models folder (name "") or a folder of another repository. */
+export type Place = {
+  name: string; path: string; repo: string; there: boolean;
+  branch: string | null; changed: number; unpushed: number | null; // null: no repository, or a branch that is on no remote
+  auto: boolean; backup: boolean; // the service commits its changes; and pushes them
+};
+export const listPlaces = async (): Promise<Place[]> => (await call("GET", "places")).json();
+/** The PC's repositories, with the CAAD projects in them that aren't shown yet. */
+export type Repository = { repo: string; path: string; projects: string[]; added: boolean };
+export const listRepositories = async (): Promise<Repository[]> => (await call("GET", "repositories")).json();
+/** Show a repository's folder in the workspace; `create`: make it a CAAD project first. */
+export const addPlace = async (path: string, create: boolean, name = ""): Promise<{ name: string }> => (await call("POST", "places", { path, create: create ? "1" : "", name })).json();
+export const removePlace = async (name: string): Promise<void> => { await call("DELETE", "places", { name }); };
+
 const fromBase64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 function toBase64(data: Uint8Array): string {
   let s = "";

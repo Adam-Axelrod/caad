@@ -168,7 +168,7 @@ async function run() {
   step("write_part, edit_feature, export_part, open_part", async () => {
     let r = await call("write_part", { path: "caad-examples/designs/plate2.py", code: "from build123d import *\n\nwith BuildPart() as plate:\n    Box(60, 40, 5)\n    with GridLocations(44, 24, 2, 2):\n        Hole(2.2)\n    fillet(plate.edges().filter_by(Axis.Z), radius=4)\n" });
     check(r.text.includes("caad-examples/designs/plate2.py: built OK") && r.text.includes("60 × 40 × 5"), "write_part new part", r.text);
-    check((await page.$$eval("#parts li", (l) => l.map((x) => x.textContent))).includes("plate2.py"), "the new part appears in the parts list and is shown");
+    check((await page.$$eval("#parts li", (l) => l.map((x) => x.textContent))).includes("plate2"), "the new part appears in the parts list and is shown");
     image(await call("render", { view: "iso" }), "agent-render-plate.png");
     await app.shot("agent-page.png");
     r = await call("edit_feature", { feature: 5, changes: { radius: "6" }, path: "caad-examples/designs/bracket.py" });

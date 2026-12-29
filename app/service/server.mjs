@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { loadConfig } from "./config.mjs";
 import { Files, HttpError } from "./files.mjs";
+import { Places } from "./places.mjs";
 import { autocommit } from "./history.mjs";
 import { Imports } from "./imports.mjs";
 
@@ -23,11 +24,12 @@ const MAX_BODY = 256 << 20;
 const BUILD_LIMIT_MS = 180_000; // a design that runs longer is stopped (an endless loop)
 const TOOL_LIMIT_MS = 120_000;
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".wasm": "application/wasm",
-  ".json": "application/json", ".svg": "image/svg+xml", ".md": "text/markdown; charset=utf-8", ".py": "text/plain; charset=utf-8", ".woff2": "font/woff2" };
+  ".json": "application/json", ".svg": "image/svg+xml", ".md": "text/markdown; charset=utf-8", ".py": "text/plain; charset=utf-8", ".woff2": "font/woff2", ".png": "image/png", ".ico": "image/x-icon" };
 
 const config = loadConfig();
 await mkdir(config.workspace, { recursive: true });
 const files = new Files(config.workspace, config.folders);
+const places = new Places(files, config);
 const imports = new Imports(files, PYTHON);
 if (!existsSync(join(DIST, "index.html"))) { console.error("The app isn't built yet: run service/setup.sh"); process.exit(1); }
 
@@ -145,7 +147,7 @@ const json = (res, value) => res.writeHead(200, { "content-type": "application/j
 
 async function api(req, res, url) {
   const path = url.searchParams.get("path"), call = `${req.method} ${url.pathname.slice(5)}`;
-  if (call === "GET status") return json(res, { workspace: files.root, folders: config.folders, pages: pages.size });
+  if (call === "GET status") return json(res, { workspace: files.root, folders: Object.fromEntries(files.folders), pages: pages.size });
   if (call === "GET scan") return json(res, await files.scan());
   if (call === "GET revision") return json(res, { revision: await files.revision() });
   if (call === "GET stat") return json(res, await files.stat(path));
@@ -161,6 +163,10 @@ async function api(req, res, url) {
   if (call === "DELETE file") return json(res, await files.remove(path));
   if (call === "POST folder") { await files.folder(path); return json(res, {}); }
   if (call === "POST rename") { await files.rename(path, url.searchParams.get("to")); return json(res, {}); }
+  if (call === "GET places") return json(res, await places.list());
+  if (call === "GET repositories") return json(res, await places.repositories());
+  if (call === "POST places") return json(res, await places.add(path, url.searchParams.get("create") === "1", url.searchParams.get("name")));
+  if (call === "DELETE places") { places.remove(url.searchParams.get("name")); return json(res, {}); }
   if (call === "GET import") return json(res, imports.job);
   if (call === "POST import") {
     const form = await new Response(await body(req), { headers: { "content-type": req.headers["content-type"] ?? "" } }).formData().catch(() => { throw new HttpError(400, "Not a form with files"); });

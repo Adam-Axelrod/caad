@@ -11,7 +11,7 @@ import { icon } from "./icons";
 import { PALETTE, partToken } from "./colors";
 import { Kernel, type Assembly, type BuildResult, type ExportResult, type Feature, type FeatureGrip, type ImportChoices, type ImportSource, type Kind, type Mate, type SelectInfo } from "./kernel";
 import { FUSION_FILES, ImportCard, isFusion } from "./import";
-import { Conflict, SERVICE, ServiceWorkspace } from "./service";
+import { addPlace, Conflict, listPlaces, listRepositories, removePlace, SERVICE, ServiceWorkspace, type Place } from "./service";
 import { canOpenFolders, canReopen, examples, forgetFolder, indexWorkspace, openFolder, projectFile, projectOf, recentFolders, rememberFolder, reopen,
   solidParts, STEP, type Recent, type ScannedFile, type Workspace, type WorkspaceIndex } from "./project";
 import { originPlanes, PlanePicker } from "./plane-picker";
@@ -107,14 +107,22 @@ let treeParts: string | null = ""; // the open design's parts as the Files tree 
 /** The open design's parts as listed (docs/08): those with a feature that makes a solid, from its last build, else its text. */
 const openParts = () => state.result?.timeline ? state.result.timeline.parts.filter((p) => p.name && p.solid).map((p) => p.name!) : solidParts(editor.text);
 
+/** Another design is on its way: say so over the view, and fade the last one, until its first build is shown. */
+function showOpening(path: string | null) {
+  document.body.classList.toggle("opening", path !== null);
+  $("opening").hidden = path === null;
+  if (path !== null) $("opening").innerHTML = `<i class="spinner"></i><span>Opening <b>${esc(path.split("/").pop()!.replace(/\.py$/, ""))}</b>…</span>`;
+}
+
 async function rebuild(): Promise<BuildResult | null> {
   if (!state.path) return null;
   if (!state.path.endsWith(".py")) { showNotPart(); return null; }
-  const t = performance.now();
+  const t = performance.now(), path = state.path;
   let r: BuildResult | null;
   try { r = await kernel.build(editor.text, state.path, state.upto, state.editing); }
-  catch (e) { say("Kernel error: " + (e as Error).message, true); return null; }
+  catch (e) { if (state.path === path) showOpening(null); say("Kernel error: " + (e as Error).message, true); return null; }
   if (!r) return null; // replaced by a newer build
+  if (state.path === path) showOpening(null);
   state.result = r;
   viewer.setMesh(r.mesh, state.fitNext && !!r.mesh, false, r.assembly?.placements);
   void notes.show(state.workspace ? notesKey(state.workspace.name, state.path) : null);
@@ -144,6 +152,7 @@ async function rebuild(): Promise<BuildResult | null> {
 
 /** A file that isn't Python (pyproject.toml): its text in the code pane, nothing to build. */
 function showNotPart() {
+  showOpening(null);
   state.result = null;
   void notes.show(null);
   viewer.setMesh(null, false);
@@ -347,16 +356,41 @@ async function setWorkspace(ws: Workspace, handle?: FileSystemDirectoryHandle) {
   await refreshBrowser();
   if (handle) rememberFolder(handle, state.index.projects.length);
   renderWorkspaceBox();
-  const first = state.index.projects.flatMap((p) => p.files).find((f) => f.kind === "design") ?? state.index.loose[0];
+  const designs = [...state.index.projects.flatMap((p) => p.files), ...state.index.loose].filter((f) => f.kind === "design");
+  const first = designs.find((f) => f.path === lastOpen(ws)) ?? designs[0] ?? state.index.loose[0]; // where you were
   if (first) await openPart(first.path);
   else { crumb(); statusLine(null); showTimeline(); setTab("files"); }
 }
 
+/** The design this tab had open last in a workspace, else any tab; `path` remembers one. */
+function lastOpen(ws: Workspace, path?: string): string | null {
+  const key = `caad.open.${ws instanceof ServiceWorkspace ? "pc" : ws.writable ? "folder" : "examples"}.${ws.name}`;
+  for (const store of [() => sessionStorage, () => localStorage]) {
+    try { if (path) store().setItem(key, path); else { const p = store().getItem(key); if (p) return p; } } catch { /* private window */ }
+  }
+  return null;
+}
+
+/** Where the PC's projects live (docs/10): asked again after changes, and now and then while the Files tab shows. */
+let places: Place[] | null = null;
+async function refreshPlaces() {
+  if (!(state.workspace instanceof ServiceWorkspace)) { places = null; return; }
+  const now = await listPlaces().catch(() => null);
+  if (!now || JSON.stringify(now) === JSON.stringify(places) || !(state.workspace instanceof ServiceWorkspace)) return;
+  places = now;
+  if (!$("parts").querySelector("input")) files.render(); // not while a name is typed there
+  renderWorkspaceBox();
+}
+
 function renderWorkspaceBox() {
   const ws = state.workspace;
+  $("workspace").hidden = ws instanceof ServiceWorkspace; // the tree's headings say where things are; New has the switcher
   const n = state.index.projects.length;
   $("workspace").innerHTML = ws ? `${icon(ws.writable ? "folder" : "lock")}<span class="ws-text"><b>${esc(ws.name)}</b><small>${ws instanceof ServiceWorkspace ? "on the PC" : ws.writable ? "workspace" : "bundled"} · ${n} project${n === 1 ? "" : "s"}</small></span>${icon("swap", "sw")}` : "";
-  $("files-foot").innerHTML = ws ? (ws.writable ? `${icon("check")}Saved to disk as you work` : `${icon("lock")}Examples: edits stay in this page`) : "";
+  const at = places && state.path ? files.placeOf(state.path) : undefined;
+  if (at && !at.auto && at.branch !== null) $("files-foot").innerHTML = `${icon("check")}<span>Saved on the PC. Committing to ${esc(at.repo)} is up to you</span>`;
+  else if (at?.backup) $("files-foot").innerHTML = `${icon("check")}<span>Saved and backed up by itself</span>`;
+  else $("files-foot").innerHTML = ws ? (ws.writable ? `${icon("check")}Saved to disk as you work` : `${icon("lock")}Examples: edits stay in this page`) : "";
 }
 
 /** Scan the workspace: its projects and their files by kind. */
@@ -364,6 +398,9 @@ async function refreshBrowser() {
   const ws = state.workspace;
   state.files = ws ? await ws.scan() : [];
   state.index = indexWorkspace(state.files, ws?.name ?? "");
+  if (!(ws instanceof ServiceWorkspace)) places = null;
+  else if (!places) await refreshPlaces(); // the first time before the tree is drawn: nothing jumps
+  else void refreshPlaces();
   files.render();
   renderWorkspaceBox();
 }
@@ -372,13 +409,22 @@ async function refreshBrowser() {
 function crumb() {
   const ws = state.workspace, path = state.path;
   const project = path ? projectOf(state.index, path) : undefined;
-  $("crumb").innerHTML = ws ? `${icon("folder")}<b>${esc(project?.name ?? ws.name)}</b>${path ? `<span>/</span><span>${esc(path.split("/").pop()!)}</span>` : ""}${icon("down")}`
+  const file = path?.split("/").pop(), design = file?.replace(/\.py$/, "");
+  $("crumb").innerHTML = ws ? `${icon(path ? "part" : "folder")}<span class="pj">${esc(project?.name ?? ws.name)}</span>${path ? `<span class="sl">/</span><b>${esc(design!)}</b>` : ""}${icon("down")}`
     : `${icon("folder")}<span>No folder open</span>`;
+  $("crumb").title = `${path ?? "The open project and design"}\nClick to switch`;
+  document.title = path ? `${design} · ${project?.name ?? ws?.name} – CAAD` : "CAAD"; // tells several tabs apart
+  if (ws && path?.endsWith(".py")) lastOpen(ws, path);
+  if (ws) renderWorkspaceBox(); // its foot is about the open design's repository
 }
 
 const files = new FilesPanel($("parts"), {
   workspace: () => state.workspace,
   index: () => state.index,
+  places: () => places,
+  pc: () => SERVICE,
+  addRepository: () => { void addRepository(); },
+  removePlace: (p) => { void takeAway(p); },
   paths: () => state.files.map((f) => f.path),
   path: () => state.path,
   failed: () => state.failed,
@@ -429,6 +475,7 @@ async function onMoved(from: string, to: string | null) {
 }
 
 function closePart() {
+  showOpening(null);
   state.path = null;
   void notes.show(null);
   state.result = null;
@@ -444,9 +491,10 @@ function closePart() {
   refreshCommands();
 }
 
-async function switchWorkspace(c: { recent?: Recent; examples?: true; pick?: true }) {
+async function switchWorkspace(c: { recent?: Recent; examples?: true; pick?: true; pc?: true }) {
   try {
-    if (c.examples) await setWorkspace(examples());
+    if (c.pc) await setWorkspace(new ServiceWorkspace());
+    else if (c.examples) await setWorkspace(examples());
     else if (c.recent) {
       const ws = await reopen(c.recent.handle);
       if (ws) await setWorkspace(ws, c.recent.handle);
@@ -549,7 +597,9 @@ async function openPart(path: string, rollback: number | null = null): Promise<B
   treeParts = null; // the tree shows the scanned parts now: the first build redraws it with the built ones
   crumb();
   $("file-name").textContent = path;
-  const text = await state.workspace.read(path);
+  showOpening(path);
+  let text: string;
+  try { text = await state.workspace.read(path); } catch (e) { if (state.path === path) showOpening(null); throw e; }
   editor.setText(text);
   state.saved = text;
   state.modified = await state.workspace.modified(path);
@@ -619,6 +669,75 @@ function analyzeTexts(src: string): string[] {
   }
   if (cur.length) out.push(cur.join("\n"));
   return out;
+}
+
+/** CAD in another repository on the PC: choose one, and the folder in it, which becomes a project when it isn't one. */
+async function addRepository() {
+  let list;
+  try { list = await listRepositories(); } catch (e) { say((e as Error).message, true); return; }
+  const el = $("project-panel");
+  const close = () => { el.hidden = true; el.replaceChildren(); };
+  el.innerHTML = `<header class="dlg-head">${icon("branch")}<b>CAD in another repository</b></header>
+    <p class="dlg-body muted">Its designs show here next to your other projects, and stay in that repository. CAAD saves the files and never commits them.</p>
+    <label class="field-label" for="ar-find">Repository</label><div class="dlg-body"><input type="text" id="ar-find" spellcheck="false" autocomplete="off" placeholder="Find one of ${list.length}"></div>
+    <div class="pick-list" id="ar-list" role="listbox" aria-label="Repositories"></div>
+    <label class="field-label" for="ar-path">Folder</label><div class="dlg-body"><input type="text" id="ar-path" spellcheck="false" autocomplete="off"></div>
+    <div class="field-msg" id="ar-msg"></div>
+    <div class="spacer"></div>
+    <footer class="dlg-foot"><button class="btn cancel">Cancel <kbd>Esc</kbd></button><button class="btn primary">Add <kbd>↵</kbd></button></footer>`;
+  el.hidden = false;
+  const [find, path, msg, ok] = [$<HTMLInputElement>("ar-find"), $<HTMLInputElement>("ar-path"), $("ar-msg"), el.querySelector<HTMLButtonElement>(".primary")!];
+  // Each repository, and each CAAD project in it that isn't shown yet
+  const rows = list.flatMap((r) => r.projects.length ? r.projects.map((p) => ({ repo: r.repo, path: p, is: true, note: "has CAD" }))
+    : r.added ? [] : [{ repo: r.repo, path: `${r.path}/cad`, is: false, note: "" }]).sort((a, b) => Number(b.is) - Number(a.is));
+  const isProject = (p: string) => rows.some((r) => r.is && r.path === p);
+  const say2 = () => {
+    const p = path.value.trim();
+    msg.textContent = !p ? "Choose a repository." : isProject(p) ? "A CAAD project: it's shown as it is." : `Creates ${p}/ with a pyproject.toml and designs/, unless it's a project already.`;
+    ok.disabled = !p;
+  };
+  const draw = () => {
+    const words = find.value.trim().toLowerCase();
+    $("ar-list").innerHTML = rows.filter((r) => r.repo.toLowerCase().includes(words)).map((r) =>
+      `<button role="option" aria-selected="${r.path === path.value}" data-path="${esc(r.path)}" title="${esc(r.path)}">${icon("branch")}<span>${esc(r.repo)}</span><small>${r.note}</small></button>`).join("") || `<p class="muted">No repository is called that.</p>`;
+    for (const b of el.querySelectorAll<HTMLButtonElement>("#ar-list button")) b.onclick = () => { path.value = b.dataset.path!; draw(); say2(); };
+  };
+  const add = async () => {
+    const p = path.value.trim().replace(/\/+$/, "");
+    if (!p) return;
+    ok.disabled = true;
+    try {
+      const { name } = await addPlace(p, true);
+      close();
+      places = null;
+      await refreshBrowser();
+      setTab("files");
+      const design = state.index.projects.find((x) => x.root === name)?.files.find((f) => f.kind === "design");
+      if (design) await openPart(design.path);
+      message(`${name} is here now${design ? "" : ": use New, New design to start"}`);
+      if (!design) void files.newFile(name, "design");
+    } catch (e) { msg.textContent = (e as Error).message; msg.className = "field-msg bad"; ok.disabled = false; }
+  };
+  find.oninput = draw;
+  path.oninput = () => { msg.className = "field-msg"; draw(); say2(); };
+  el.onkeydown = (e) => { if (e.key === "Escape") close(); else if (e.key === "Enter" && e.target === path) { e.preventDefault(); void add(); }
+    else if (e.key === "Enter" && e.target === find) { e.preventDefault(); el.querySelector<HTMLButtonElement>("#ar-list button")?.click(); path.focus(); } };
+  el.querySelector<HTMLButtonElement>(".cancel")!.onclick = close;
+  ok.onclick = () => { void add(); };
+  draw(); say2();
+  find.focus();
+}
+
+/** Stop showing another repository's folder; its files stay. */
+async function takeAway(p: Place) {
+  try {
+    await removePlace(p.name);
+    if (state.path?.startsWith(p.name + "/")) closePart();
+    places = null;
+    await refreshBrowser();
+    if (!state.path) { const next = state.index.projects.flatMap((x) => x.files).find((f) => f.kind === "design"); if (next) await openPart(next.path); }
+    message(`${p.repo} is no longer shown; its files are still in ${p.path}`, { action: "Undo", run: async () => { await addPlace(p.path, false, p.name); places = null; await refreshBrowser(); } });
+  } catch (e) { say((e as Error).message, true); }
 }
 
 /** New project: a docked dialog with the name, the first design and what it will write. */
@@ -1715,6 +1834,7 @@ register(
   { id: "fit", label: "Fit", icon: "fit", key: "f", run: () => { const bb = viewer.bbox; if (bb) viewer.fit(bb, { keep: true, animate: true }); } },
   { id: "normal", label: "View normal to", icon: "target", key: "n", title: "Look straight at the selected flat face, or the sketch", run: () => viewNormal() },
   { id: "shortcuts", label: "Keyboard shortcuts", icon: "keyboard", key: "?", run: () => shortcutSheet() },
+  { id: "find", label: "Find a design or part", key: "ctrl+p", enabled: () => !!state.workspace, run: () => { showRail(true); setTab("files"); const f = $<HTMLInputElement>("find"); f.focus(); f.select(); } },
   { id: "code", label: "Show or hide the code", icon: "code", key: "ctrl+j", run: () => showCode(document.body.classList.contains("code-hidden")) },
   { id: "escape", label: "Back out: cancel the dialog, clear the selection", key: "escape", mode: "part",
     run: () => { if (planePicker) stopPlanePicker(); else if (notes.toolActive) notes.stopTool(); else if (featureDialog.open) featureDialog.cancel(); else if (!$("project-panel").hidden) { $("project-panel").hidden = true; } else if (notes.listOpen) notes.closeList(); else clearSelection(); } },
@@ -1848,6 +1968,16 @@ $("crumb").onclick = () => {
   menu($("crumb"), sections, { className: "parts-menu" });
 };
 $("workspace").onclick = () => files.switcher($("workspace"));
+{ // the search over the tree: Enter opens the first one found, ↓ goes to them, Esc shows the tree again
+  const find = $<HTMLInputElement>("find");
+  find.oninput = () => files.find(find.value);
+  find.onkeydown = (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); find.value = ""; files.find(""); find.blur(); }
+    else if (e.key === "Enter" && find.value.trim()) { files.openFound(); find.value = ""; files.find(""); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); $("parts").querySelector<HTMLElement>("li[tabindex]")?.focus(); }
+  };
+}
+setInterval(() => { if (!document.hidden && !$("files-tab").hidden) void refreshPlaces(); }, 15_000); // a commit or another branch changes no file CAAD watches
 $("new-menu").innerHTML = `${icon("plus")}New`;
 $("new-menu").onclick = () => files.newMenu($("new-menu"));
 

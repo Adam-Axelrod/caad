@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CAAD</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="./icon-32.png" sizes="32x32" type="image/png">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <script>
     // The theme before the first paint (src/theme.ts keeps it up to date): no flash of the wrong one.
     try {
@@ -15,8 +17,8 @@
 </head>
 <body class="no-workspace">
   <header id="topbar">
-    <span class="brand">CAAD</span>
-    <button id="crumb" class="crumb" title="The open project and part: click to switch parts"></button>
+    <img class="brand" src="./icon.svg" alt="CAAD" title="CAAD">
+    <button id="crumb" class="crumb" title="The open project and design: click to switch"></button>
     <nav id="commands" class="commands" aria-label="Commands"></nav>
     <span class="spacer"></span>
     <button id="undo" class="icon-btn" disabled></button>
@@ -35,7 +37,7 @@
       </div>
       <section id="files-tab" class="rail-tab" role="tabpanel" hidden>
         <button id="workspace" class="ws" title="Switch workspace"></button>
-        <div class="section-label">Projects <button id="new-menu" class="btn small" title="New design, shared code or project"></button></div>
+        <div class="find-row"><input id="find" type="search" placeholder="Find…" title="Find a design or part by name (Ctrl+P)" aria-label="Find a design or part" spellcheck="false" autocomplete="off"><button id="new-menu" class="btn small" title="New design or project, or a repository's folder"></button></div>
         <div class="rail-scroll"><ul id="parts" class="tree"></ul></div>
         <div id="files-foot" class="rail-foot"></div>
       </section>
@@ -50,6 +52,7 @@
       <button id="toggle-code" class="icon-btn" title="Show the code · Ctrl+J"></button>
       <div id="sketch-status" hidden></div>
       <div id="overlay">Loading the CAD kernel…</div>
+      <div id="opening" role="status" hidden></div>
       <div id="start" hidden></div>
       <div id="selection" hidden></div>
       <div id="status"></div>
